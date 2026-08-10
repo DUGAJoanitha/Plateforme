@@ -54,6 +54,11 @@ return [
 
     'url' => env('APP_URL', 'http://localhost'),
 
+    // The Nuxt frontend's own URL — distinct from 'url' above (this backend's
+    // own address). Used when an email needs to link the user back into the
+    // app itself (e.g. UserInvitedNotification's "Se connecter" button).
+    'frontend_url' => env('FRONTEND_URL', 'http://localhost:3000'),
+
     /*
     |--------------------------------------------------------------------------
     | Application Timezone

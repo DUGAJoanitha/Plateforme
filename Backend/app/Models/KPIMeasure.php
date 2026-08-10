@@ -15,6 +15,7 @@ class KPIMeasure extends Model
     protected $fillable = [
         'kpi_id',
         'value',
+        'source',
         'collected_at',
         'collected_by',
         'notes',

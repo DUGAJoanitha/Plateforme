@@ -9,6 +9,7 @@ use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Storage;
 use Maatwebsite\Excel\Facades\Excel;
 use Barryvdh\DomPDF\Facade\Pdf;
+use Laravel\Sanctum\Sanctum;
 use Tests\TestCase;
 
 class ReportControllerTest extends TestCase
@@ -31,7 +32,8 @@ class ReportControllerTest extends TestCase
     {
         Storage::fake('public');
         
-        $response = $this->actingAs($this->user)->postJson("/api/v1/projects/{$this->project->id}/reports/generate", [
+        Sanctum::actingAs($this->user, ['*']);
+        $response = $this->postJson("/api/v1/projects/{$this->project->id}/reports/generate", [
             'type' => 'full',
             'format' => 'pdf',
         ]);
@@ -52,7 +54,8 @@ class ReportControllerTest extends TestCase
         Excel::fake();
         Storage::fake('public');
         
-        $response = $this->actingAs($this->user)->postJson("/api/v1/projects/{$this->project->id}/reports/generate", [
+        Sanctum::actingAs($this->user, ['*']);
+        $response = $this->postJson("/api/v1/projects/{$this->project->id}/reports/generate", [
             'type' => 'full',
             'format' => 'excel',
         ]);
@@ -81,7 +84,8 @@ class ReportControllerTest extends TestCase
             'file_path' => $filePath,
         ]);
 
-        $response = $this->actingAs($this->user)->get("/api/v1/reports/{$report->id}/download");
+        Sanctum::actingAs($this->user, ['*']);
+        $response = $this->get("/api/v1/reports/{$report->id}/download");
 
         $response->assertStatus(200);
         $response->assertHeader('Content-Type', 'application/pdf');

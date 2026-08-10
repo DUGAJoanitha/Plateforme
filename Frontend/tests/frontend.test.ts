@@ -3,9 +3,8 @@ import { mount } from '@vue/test-utils'
 import Dashboard from '../app/pages/dashboard.vue'
 import DashboardKpi from '../app/pages/dashboard-kpi.vue'
 import Finance from '../app/pages/finance.vue'
-import Projects from '../app/pages/projects.vue'
+import Projects from '../app/pages/projects/index.vue'
 import Login from '../app/pages/login.vue'
-import Signup from '../app/pages/signup.vue'
 
 describe('Frontend Pages', () => {
   it('Dashboard page mounts properly', () => {
@@ -30,11 +29,6 @@ describe('Frontend Pages', () => {
 
   it('Login page mounts properly', () => {
     const wrapper = mount(Login)
-    expect(wrapper.exists()).toBe(true)
-  })
-
-  it('Signup page mounts properly', () => {
-    const wrapper = mount(Signup)
     expect(wrapper.exists()).toBe(true)
   })
 })

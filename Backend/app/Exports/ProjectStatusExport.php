@@ -45,7 +45,7 @@ class ProjectStatusExport implements FromCollection, WithHeadings, WithMapping, 
             number_format($spent, 2, '.', ''),
             $burnRate,
             $progress,
-            $project->risks->where('score', '>=', 75)->count(),
+            $project->risks->where('score', '>=', \App\Models\Risk::CRITICAL_THRESHOLD)->count(),
         ];
     }
 

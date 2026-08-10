@@ -6,6 +6,7 @@ use App\Models\Organisation;
 use App\Models\Project;
 use App\Models\User;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Laravel\Sanctum\Sanctum;
 use Tests\TestCase;
 
 class SecurityTest extends TestCase
@@ -23,7 +24,8 @@ class SecurityTest extends TestCase
         $org = Organisation::factory()->create();
         $user = User::factory()->create(['org_id' => $org->id]);
 
-        $response = $this->actingAs($user)->getJson('/api/v1/auth/me');
+        Sanctum::actingAs($user, ['*']);
+        $response = $this->getJson('/api/v1/auth/me');
         $response->assertStatus(200);
     }
 
@@ -36,7 +38,8 @@ class SecurityTest extends TestCase
         $project = Project::factory()->create(['org_id' => $org2->id]);
 
         // Route to get project details
-        $response = $this->actingAs($user)->getJson("/api/v1/projects/{$project->id}");
+        Sanctum::actingAs($user, ['*']);
+        $response = $this->getJson("/api/v1/projects/{$project->id}");
         
         // Assuming your Controller checks authorizeProject() which throws a 403
         $response->assertStatus(403);
@@ -50,7 +53,8 @@ class SecurityTest extends TestCase
         $superAdmin = User::factory()->create(['org_id' => $org1->id, 'role' => 'super_admin']);
         $project = Project::factory()->create(['org_id' => $org2->id]);
 
-        $response = $this->actingAs($superAdmin)->getJson("/api/v1/projects/{$project->id}");
+        Sanctum::actingAs($superAdmin, ['*']);
+        $response = $this->getJson("/api/v1/projects/{$project->id}");
         
         $response->assertStatus(200);
     }

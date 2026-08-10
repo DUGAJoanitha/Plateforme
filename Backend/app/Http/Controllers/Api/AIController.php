@@ -2,16 +2,36 @@
 
 namespace App\Http\Controllers\Api;
 
+use App\Concerns\AuthorizesOrganisation;
 use App\Http\Controllers\Controller;
+use App\Models\Activity;
+use App\Models\AIConversation;
 use App\Models\AIRecommendation;
+use App\Models\BudgetLine;
+use App\Models\KPI;
 use App\Models\Project;
+use App\Models\Risk;
 use App\Services\AIService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Validation\Rule;
 
 class AIController extends Controller
 {
+    use AuthorizesOrganisation;
+
     public function __construct(protected AIService $aiService) {}
+
+    /**
+     * GET /api/v1/ai/status
+     * Statut du moteur IA pour la page Paramètres : quel provider est
+     * réellement configuré (Gemini/OpenAI), ou si l'app tourne en mode mock
+     * faute de clé API.
+     */
+    public function status(): JsonResponse
+    {
+        return response()->json(['data' => $this->aiService->status()]);
+    }
 
     /**
      * POST /api/v1/projects/{project}/ai/analyze
@@ -120,17 +140,130 @@ class AIController extends Controller
             $this->authorizeProject($project);
         }
 
-        $result = $this->aiService->chat($validated['message'], $project);
+        $result = $this->aiService->chat($validated['message'], $request->user(), $project);
 
         return response()->json(['data' => $result]);
     }
 
-    // ─── Helpers ───────────────────────────────────────────────────────────
-
-    private function authorizeProject(Project $project): void
+    /**
+     * POST /api/v1/ai/analyze
+     * Point d'entrée unique du widget IA contextuel (bouton ✨ "Analyser avec l'IA").
+     * Assemble les données pertinentes selon context_type, appelle l'IA, et persiste
+     * l'échange dans AIConversation (une conversation par utilisateur+contexte).
+     */
+    public function contextualAnalyze(Request $request): JsonResponse
     {
-        if ($project->org_id !== auth()->user()->org_id && auth()->user()->role !== 'super_admin') {
-            abort(403, 'Unauthorized access to this project');
+        $validated = $request->validate([
+            'context_type'  => ['required', Rule::in(['project', 'budget', 'kpi', 'activity', 'risk', 'dashboard', 'onboarding'])],
+            'context_id'    => 'nullable|integer',
+            'user_question' => 'nullable|string|max:2000',
+        ]);
+
+        $user = $request->user();
+        $contextType = $validated['context_type'];
+        $contextId = $validated['context_id'] ?? null;
+        $question = $validated['user_question'] ?? null;
+
+        $context = match ($contextType) {
+            'project' => ['project' => $this->resolveProject($contextId)],
+            'budget'  => ['budgetLine' => $this->resolveBudgetLine($contextId)],
+            'kpi'     => ['kpi' => $this->resolveKpi($contextId)],
+            'activity' => ['activity' => $this->resolveActivity($contextId)],
+            'risk'    => ['risk' => $this->resolveRisk($contextId)],
+            'dashboard' => ['stats' => $this->buildDashboardStats($user)],
+            'onboarding' => ['sector' => $user->organisation?->sector],
+            default => [],
+        };
+
+        $result = $this->aiService->contextualAnalyze($contextType, $context, $question);
+
+        $conversation = AIConversation::firstOrNew([
+            'user_id' => $user->id,
+            'context_type' => $contextType,
+            'context_id' => $contextId,
+        ]);
+        if (!$conversation->exists) {
+            $conversation->messages = [];
         }
+        $conversation->appendExchange($question, $result['response']);
+
+        return response()->json([
+            'data' => [
+                'response'        => $result['response'],
+                'mode'            => $result['mode'],
+                'conversation_id' => $conversation->id,
+                'messages'        => $conversation->messages,
+            ],
+        ]);
+    }
+
+    private function resolveProject(?int $id): Project
+    {
+        abort_if(!$id, 422, 'context_id requis pour context_type=project');
+        $project = Project::findOrFail($id);
+        $this->authorizeProject($project);
+
+        return $project;
+    }
+
+    private function resolveBudgetLine(?int $id): BudgetLine
+    {
+        abort_if(!$id, 422, 'context_id requis pour context_type=budget');
+        $budgetLine = BudgetLine::with('project')->findOrFail($id);
+        $this->authorizeProject($budgetLine->project);
+
+        return $budgetLine;
+    }
+
+    private function resolveKpi(?int $id): KPI
+    {
+        abort_if(!$id, 422, 'context_id requis pour context_type=kpi');
+        $kpi = KPI::with('project')->findOrFail($id);
+        $this->authorizeProject($kpi->project);
+
+        return $kpi;
+    }
+
+    private function resolveActivity(?int $id): Activity
+    {
+        abort_if(!$id, 422, 'context_id requis pour context_type=activity');
+        $activity = Activity::with('project')->findOrFail($id);
+        $this->authorizeProject($activity->project);
+
+        return $activity;
+    }
+
+    /**
+     * The Risk module (unlike KPI/budget/activity) has no broad readership —
+     * accountant/field_agent/partner are blocked from raw risk detail
+     * everywhere else (RiskPolicy), so this endpoint must enforce the same
+     * Policy, not just org-scoping, or it would reopen exactly the access
+     * the Priority 0 correction closed.
+     */
+    private function resolveRisk(?int $id): Risk
+    {
+        abort_if(!$id, 422, 'context_id requis pour context_type=risk');
+        $risk = Risk::with('project')->findOrFail($id);
+        $this->authorizeProject($risk->project);
+        $this->authorize('view', $risk);
+
+        return $risk;
+    }
+
+    private function buildDashboardStats($user): array
+    {
+        $query = Project::query();
+        if ($user->role !== 'super_admin') {
+            $query->where('org_id', $user->org_id);
+        }
+
+        $projects = $query->get();
+
+        return [
+            'total_projects'    => $projects->count(),
+            'at_risk_projects'  => $projects->where('risk_score', '>=', 50)->count(),
+            'active_projects'   => $projects->where('status', 'active')->count(),
+            'completed_projects' => $projects->where('status', 'completed')->count(),
+        ];
     }
 }

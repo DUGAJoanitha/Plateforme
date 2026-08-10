@@ -2,6 +2,7 @@
 
 namespace Database\Factories;
 
+use App\Models\Organisation;
 use Illuminate\Database\Eloquent\Factories\Factory;
 
 /**
@@ -17,7 +18,9 @@ class ProgrammeFactory extends Factory
     public function definition(): array
     {
         return [
-            //
+            'org_id' => Organisation::factory(),
+            'name' => $this->faker->unique()->words(3, true),
+            'description' => $this->faker->sentence(),
         ];
     }
 }

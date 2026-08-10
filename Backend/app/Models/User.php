@@ -5,6 +5,7 @@ namespace App\Models;
 // use Illuminate\Contracts\Auth\MustVerifyEmail;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
+use Illuminate\Database\Eloquent\Relations\BelongsToMany;
 use Illuminate\Database\Eloquent\Relations\HasMany;
 use Illuminate\Foundation\Auth\User as Authenticatable;
 use Illuminate\Notifications\Notifiable;
@@ -28,8 +29,15 @@ class User extends Authenticatable
         'phone',
         'bio',
         'avatar_url',
+        'notification_preferences',
+        'calendar_preferences',
         'is_active',
+        'must_change_password',
         'fcm_token',
+        'last_login_at',
+        'two_factor_secret',
+        'two_factor_enabled',
+        'two_factor_confirmed_at',
     ];
 
     /**
@@ -53,8 +61,11 @@ class User extends Authenticatable
         'password' => 'hashed',
         'two_factor_enabled' => 'boolean',
         'is_active' => 'boolean',
+        'must_change_password' => 'boolean',
         'last_login_at' => 'datetime',
         'two_factor_confirmed_at' => 'datetime',
+        'notification_preferences' => 'array',
+        'calendar_preferences' => 'array',
     ];
 
     /**
@@ -114,6 +125,33 @@ class User extends Authenticatable
     }
 
     /**
+     * Get all personal quick notes for this user (never shared, never
+     * project-linked — see NoteController).
+     */
+    public function notes(): HasMany
+    {
+        return $this->hasMany(Note::class, 'user_id');
+    }
+
+    /**
+     * Get all personal tasks for this user (outside any project — see
+     * PersonalTaskController).
+     */
+    public function personalTasks(): HasMany
+    {
+        return $this->hasMany(PersonalTask::class, 'user_id');
+    }
+
+    /**
+     * Programmes (portfolios) this user is a member of at the group level —
+     * distinct from being assigned to individual activities within a project.
+     */
+    public function programmes(): BelongsToMany
+    {
+        return $this->belongsToMany(Programme::class, 'programme_user');
+    }
+
+    /**
      * Get all audit logs for this user
      */
     public function auditLogs(): HasMany
@@ -142,19 +180,25 @@ class User extends Authenticatable
      */
     public function can($ability, $arguments = []): bool
     {
-        // This can be expanded with a full permission system
+        // Historically a broad ad hoc permission map; every ability string that
+        // used to live here for Budget/Expense/KPI has since been migrated to a
+        // real, enforced Policy (BudgetLinePolicy, ExpensePolicy, KPIPolicy — see
+        // AppServiceProvider). Removed rather than left dead, to avoid the same
+        // "declared but never checked" confusion those caused. 'validate_data'
+        // is the only ability still actually read anywhere (see
+        // FieldController::validateSubmission) — it has no dedicated Policy yet.
         $rolePermissions = [
             'super_admin' => ['*'],
-            'coordinator' => ['view_all_projects', 'manage_activities', 'validate_expenses', 'manage_teams'],
-            'se_manager' => ['view_projects', 'manage_kpis', 'generate_reports', 'analyze_data'],
-            'field_agent' => ['submit_data', 'view_own_activities', 'collect_kpis'],
-            'accountant' => ['manage_expenses', 'view_budgets', 'generate_financial_reports'],
-            'funder' => ['view_reports', 'view_dashboards'],
-            'partner' => ['view_projects', 'view_dashboards'],
+            'coordinator' => ['validate_data'],
+            'se_manager' => ['validate_data'],
+            'field_agent' => [],
+            'accountant' => [],
+            // 'funder' merged into 'partner' — see 2026_07_27_014516_merge_funder_role_into_partner.php.
+            'partner' => [],
         ];
 
         $userPermissions = $rolePermissions[$this->role] ?? [];
-        
+
         return in_array('*', $userPermissions) || in_array($ability, $userPermissions);
     }
 

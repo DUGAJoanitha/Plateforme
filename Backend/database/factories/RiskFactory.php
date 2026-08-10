@@ -22,11 +22,14 @@ class RiskFactory extends Factory
     {
         return [
             'project_id' => Project::factory(),
+            'title' => fake()->sentence(4),
             'description' => fake()->sentence(),
+            'category' => fake()->randomElement(Risk::CATEGORIES),
             'probability' => fake()->numberBetween(1, 5),
             'impact' => fake()->numberBetween(1, 5),
-            'status' => fake()->randomElement(['identified', 'monitored', 'mitigated', 'closed']),
+            'status' => fake()->randomElement(['identified', 'monitoring', 'mitigated', 'occurred', 'closed']),
             'mitigation' => fake()->paragraph(),
+            'identified_at' => now(),
         ];
     }
 }

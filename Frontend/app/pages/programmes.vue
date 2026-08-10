@@ -1,12 +1,12 @@
 <template>
   <div class="p-6 md:p-8 space-y-8 antialiased">
     <!-- Header -->
-    <div class="flex items-center justify-between">
+    <div class="page-header">
       <div>
-        <h1 class="text-3xl font-bold text-gray-900" style="text-wrap: balance;">Programmes</h1>
-        <p class="text-sm text-gray-500 mt-1" style="text-wrap: pretty;">Gérez les programmes stratégiques et suivez leur avancement global.</p>
+        <h1 class="page-title" style="text-wrap: balance;">Programmes</h1>
+        <p class="page-subtitle" style="text-wrap: pretty;">Regroupez plusieurs projets et assignez une équipe au niveau du portefeuille.</p>
       </div>
-      <button class="flex items-center gap-2 bg-brand-teal text-white text-sm font-semibold px-4 py-2 rounded-lg hover:bg-brand-dark-teal transition-colors active:scale-[0.96] shadow-sm min-h-[40px] min-w-[40px]">
+      <button class="btn-primary" @click="openCreate">
         <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
           <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 4v16m8-8H4" />
         </svg>
@@ -16,58 +16,139 @@
 
     <!-- Summary Cards -->
     <div class="grid grid-cols-1 md:grid-cols-3 gap-6">
-      <div v-for="(stat, index) in stats" :key="index" class="bg-white rounded-3xl p-6 shadow-sm border border-transparent">
-        <div class="flex items-start justify-between">
-          <div>
-            <p class="text-sm font-medium text-gray-500 mb-2">{{ stat.label }}</p>
-            <p class="text-4xl font-bold text-gray-900 tabular-nums">{{ stat.value }}</p>
-          </div>
-          <!-- Icon without background -->
-          <svg class="w-8 h-8 text-gray-400" fill="none" stroke="currentColor" viewBox="0 0 24 24" v-html="stat.iconPath"></svg>
+      <div class="card">
+        <p class="text-sm font-medium mb-2" style="color:#8a9099">Programmes actifs</p>
+        <p class="text-4xl font-bold text-on-surface tabular-nums">{{ programmes.length }}</p>
+      </div>
+      <div class="card">
+        <p class="text-sm font-medium mb-2" style="color:#8a9099">Projets associés</p>
+        <p class="text-4xl font-bold text-on-surface tabular-nums">{{ totalProjects }}</p>
+      </div>
+      <div class="card">
+        <p class="text-sm font-medium mb-2" style="color:#8a9099">Membres assignés</p>
+        <p class="text-4xl font-bold text-on-surface tabular-nums">{{ totalMembers }}</p>
+      </div>
+    </div>
+
+    <!-- Create form -->
+    <div v-if="formOpen" class="card space-y-4">
+      <h2 class="font-display font-semibold text-sm text-on-surface">Nouveau programme</h2>
+      <div class="grid grid-cols-1 gap-4">
+        <div>
+          <label class="block text-xs font-semibold text-on-surface mb-1.5">Nom</label>
+          <input v-model="form.name" class="input-field" placeholder="ex: Développement Rural Phase 1" />
         </div>
+        <div>
+          <label class="block text-xs font-semibold text-on-surface mb-1.5">Description</label>
+          <textarea v-model="form.description" class="input-field" rows="2"></textarea>
+        </div>
+      </div>
+      <p v-if="formError" class="text-xs font-medium" style="color:#ba1a1a">{{ formError }}</p>
+      <div class="flex gap-2">
+        <button class="btn-primary" :disabled="saving" @click="createProgramme">{{ saving ? 'Création...' : 'Créer' }}</button>
+        <button class="btn-secondary" @click="formOpen = false">Annuler</button>
       </div>
     </div>
 
     <!-- Programmes List -->
     <div class="space-y-6">
-      <h2 class="text-xl font-semibold text-gray-900" style="text-wrap: balance;">Programmes Actifs</h2>
-      <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
-        <div v-for="(prog, index) in programmes" :key="prog.id" 
-             class="bg-white rounded-3xl p-6 shadow-md border border-transparent flex flex-col gap-6"
+      <h2 class="text-xl font-semibold text-on-surface" style="text-wrap: balance;">Programmes actifs</h2>
+      <div v-if="loading" class="text-sm" style="color:#8a9099">Chargement...</div>
+      <div v-else-if="!programmes.length" class="text-sm" style="color:#8a9099">Aucun programme pour le moment.</div>
+      <div v-else class="grid grid-cols-1 lg:grid-cols-2 gap-6">
+        <div v-for="(prog, index) in programmes" :key="prog.id"
+             class="card flex flex-col gap-5"
              :style="{ animationDelay: `${index * 100}ms` }">
-          
+
           <div class="flex justify-between items-start">
             <div class="flex-1">
-              <h3 class="text-lg font-bold text-gray-900" style="text-wrap: balance;">{{ prog.name }}</h3>
-              <p class="text-sm text-gray-500 mt-2" style="text-wrap: pretty;">{{ prog.description }}</p>
+              <h3 class="text-lg font-bold text-on-surface" style="text-wrap: balance;">{{ prog.name }}</h3>
+              <p class="text-sm mt-2" style="color:#8a9099;text-wrap: pretty;">{{ prog.description || '—' }}</p>
             </div>
-            <button class="text-gray-400 hover:text-gray-900 transition-colors active:scale-[0.96] min-w-[40px] min-h-[40px] flex items-center justify-center -mr-2 -mt-2">
-              <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 5v.01M12 12v.01M12 19v.01M12 6a1 1 0 110-2 1 1 0 010 2zm0 7a1 1 0 110-2 1 1 0 010 2zm0 7a1 1 0 110-2 1 1 0 010 2z" />
-              </svg>
-            </button>
           </div>
 
           <div class="grid grid-cols-2 gap-4">
-            <div class="bg-gray-50 rounded-xl p-4">
-              <p class="text-xs text-gray-500 mb-1">Budget Alloué</p>
-              <p class="text-lg font-bold text-gray-900 tabular-nums">{{ prog.budget }}</p>
+            <div class="rounded-xl p-4" style="background:#ffffff">
+              <p class="text-xs mb-1" style="color:#8a9099">Projets inclus</p>
+              <p class="text-lg font-bold text-on-surface tabular-nums">{{ prog.projects_count }}</p>
             </div>
-            <div class="bg-gray-50 rounded-xl p-4">
-              <p class="text-xs text-gray-500 mb-1">Projets Inclus</p>
-              <p class="text-lg font-bold text-gray-900 tabular-nums">{{ prog.projectCount }}</p>
+            <div class="rounded-xl p-4" style="background:#ffffff">
+              <p class="text-xs mb-1" style="color:#8a9099">Membres assignés</p>
+              <p class="text-lg font-bold text-on-surface tabular-nums">{{ prog.members?.length || 0 }}</p>
             </div>
           </div>
 
-          <div class="flex items-center justify-between border-t border-gray-100 pt-4">
-            <div class="flex items-center gap-2 text-gray-500">
-              <svg class="w-5 h-5 text-gray-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M8 7V3m8 4V3m-9 8h10M5 21h14a2 2 0 002-2V7a2 2 0 00-2-2H5a2 2 0 00-2 2v12a2 2 0 002 2z" />
-              </svg>
-              <span class="text-sm font-medium tabular-nums">{{ prog.date }}</span>
-            </div>
-            <span class="text-sm font-bold text-brand-teal px-3 py-1 rounded-lg bg-brand-teal/10 tabular-nums">{{ prog.completion }}%</span>
+          <div class="flex flex-wrap gap-1.5">
+            <span v-for="m in prog.members" :key="m.id" class="badge badge-neutral">{{ m.name }}</span>
           </div>
+
+          <div class="flex items-center justify-between pt-4" style="border-top:1px solid #e7e8ea">
+            <button class="text-sm font-semibold" style="color:#16215a" @click="openMembersModal(prog)">
+              Gérer les membres
+            </button>
+            <button class="text-sm font-semibold" style="color:#4a8fa8" @click="openKpisModal(prog)">
+              Indicateurs du programme
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Members modal -->
+    <div v-if="membersModalProgramme" class="quick-modal-backdrop" @click="membersModalProgramme = null">
+      <div class="quick-modal card" @click.stop>
+        <h3 class="font-display font-semibold text-sm mb-3" style="color:#16215a">Membres — {{ membersModalProgramme.name }}</h3>
+        <p class="text-xs mb-3" style="color:#8a9099">Ces membres supervisent l'ensemble des projets du programme, pas un seul projet.</p>
+        <div class="space-y-2 mb-4" style="max-height:280px;overflow-y:auto">
+          <label v-for="u in orgUsers" :key="u.id" class="flex items-center gap-2 text-sm">
+            <input type="checkbox" :value="u.id" v-model="memberSelection" />
+            <span>{{ u.name }}</span>
+            <span class="font-mono-label text-[10px] ml-auto" style="color:#8a9099">{{ u.role }}</span>
+          </label>
+          <p v-if="!orgUsers.length" class="text-xs" style="color:#8a9099">Aucun utilisateur dans l'organisation.</p>
+        </div>
+        <div class="flex gap-2 justify-end">
+          <button class="btn-secondary" @click="membersModalProgramme = null">Annuler</button>
+          <button class="btn-primary" :disabled="savingMembers" @click="saveMembers">{{ savingMembers ? 'Enregistrement...' : 'Enregistrer' }}</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Programme KPIs modal -->
+    <div v-if="kpisModalProgramme" class="quick-modal-backdrop" @click="kpisModalProgramme = null">
+      <div class="quick-modal card" @click.stop>
+        <h3 class="font-display font-semibold text-sm mb-1" style="color:#16215a">Indicateurs — {{ kpisModalProgramme.name }}</h3>
+        <p class="text-xs mb-4" style="color:#8a9099">
+          Agrégation sur {{ programmeKpis.projects_count }} projet(s) · {{ programmeKpis.kpis_count }} KPI au total
+        </p>
+
+        <div class="card-sm mb-4 flex items-center justify-between" style="background:#ffffff">
+          <span class="text-xs font-semibold" style="color:#8a9099">Taux de réalisation global du programme</span>
+          <span class="font-mono-label text-lg font-bold" style="color:#16215a">{{ programmeKpis.programme_realisation_rate }}%</span>
+        </div>
+
+        <div v-if="loadingKpis" class="text-xs" style="color:#8a9099">Chargement...</div>
+        <div v-else-if="!programmeKpis.data?.length" class="text-xs" style="color:#8a9099">Aucun KPI dans ce programme.</div>
+        <div v-else class="space-y-3" style="max-height:280px;overflow-y:auto">
+          <div v-for="kpi in programmeKpis.data" :key="kpi.name" class="py-1.5">
+            <div class="flex items-center justify-between text-sm mb-1">
+              <div>
+                <p class="font-semibold" style="color:#16215a">{{ kpi.name }}</p>
+                <p class="text-xs" style="color:#8a9099">{{ kpi.projects_count }} projet(s) contributeur(s)</p>
+              </div>
+              <span class="font-mono-label text-sm font-semibold" style="color:#4a8fa8">{{ kpi['average_performance_%'] }}%</span>
+            </div>
+            <div class="progress-track h-2">
+              <div
+                class="h-2 rounded-full"
+                :style="`width:${Math.min(kpi['average_performance_%'], 100)}%;background:${kpi['average_performance_%'] >= 70 ? '#4a8fa8' : '#4a8fa8'}`"
+              ></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="flex justify-end mt-4">
+          <button class="btn-secondary" @click="kpisModalProgramme = null">Fermer</button>
         </div>
       </div>
     </div>
@@ -75,32 +156,107 @@
 </template>
 
 <script setup>
+import { ref, reactive, computed, onMounted } from 'vue'
+
 definePageMeta({ layout: 'default' })
 
-const stats = [
-  { 
-    label: 'Programmes Actifs', 
-    value: '12', 
-    iconPath: '<path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 11H5m14 0a2 2 0 012 2v6a2 2 0 01-2 2H5a2 2 0 01-2-2v-6a2 2 0 012-2m14 0V9a2 2 0 00-2-2M5 11V9a2 2 0 012-2m0 0V5a2 2 0 012-2h6a2 2 0 012 2v2M7 7h10" />'
-  },
-  { 
-    label: 'Budget Total (k€)', 
-    value: '4 250', 
-    iconPath: '<path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 8c-1.657 0-3 .895-3 2s1.343 2 3 2 3 .895 3 2-1.343 2-3 2m0-8c1.11 0 2.08.402 2.599 1M12 8V7m0 1v8m0 0v1m0-1c-1.11 0-2.08-.402-2.599-1M21 12a9 9 0 11-18 0 9 9 0 0118 0z" />'
-  },
-  { 
-    label: 'Projets Associés', 
-    value: '45', 
-    iconPath: '<path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 5H7a2 2 0 00-2 2v12a2 2 0 002 2h10a2 2 0 002-2V7a2 2 0 00-2-2h-2M9 5a2 2 0 002 2h2a2 2 0 002-2M9 5a2 2 0 012-2h2a2 2 0 012 2m-3 7h3m-3 4h3m-6-4h.01M9 16h.01" />'
-  }
-]
+const programmes = ref([])
+const orgUsers = ref([])
+const loading = ref(true)
 
-const programmes = [
-  { id: 1, name: 'Développement Rural Phase 1', description: 'Amélioration des infrastructures rurales, incluant l\'accès à l\'eau potable et l\'électrification des villages isolés.', budget: '1 200 k€', projectCount: 14, date: 'Jusqu\'au 31 Déc 2026', completion: 65 },
-  { id: 2, name: 'Éducation pour Tous', description: 'Construction de centres de formation et distribution de matériel éducatif dans les régions défavorisées.', budget: '850 k€', projectCount: 8, date: 'Jusqu\'au 15 Sep 2026', completion: 40 },
-  { id: 3, name: 'Modernisation Santé', description: 'Équipement des centres de santé régionaux et formation du personnel médical aux nouvelles technologies.', budget: '1 500 k€', projectCount: 12, date: 'Jusqu\'au 01 Mar 2027', completion: 15 },
-  { id: 4, name: 'Soutien Agriculture Locale', description: 'Programme d\'aide aux agriculteurs avec des semences améliorées et des techniques d\'irrigation modernes.', budget: '700 k€', projectCount: 11, date: 'Jusqu\'au 30 Juin 2026', completion: 82 },
-]
+const formOpen = ref(false)
+const saving = ref(false)
+const formError = ref('')
+const form = reactive({ name: '', description: '' })
+
+const membersModalProgramme = ref(null)
+const memberSelection = ref([])
+const savingMembers = ref(false)
+
+const kpisModalProgramme = ref(null)
+const programmeKpis = ref({ data: [], programme_realisation_rate: 0, projects_count: 0, kpis_count: 0 })
+const loadingKpis = ref(false)
+
+const totalProjects = computed(() => programmes.value.reduce((sum, p) => sum + (p.projects_count || 0), 0))
+const totalMembers = computed(() => programmes.value.reduce((sum, p) => sum + (p.members?.length || 0), 0))
+
+const load = async () => {
+  loading.value = true
+  try {
+    const res = await apiFetch('/v1/programmes')
+    programmes.value = res.data || []
+  } catch {
+    programmes.value = []
+  } finally {
+    loading.value = false
+  }
+}
+
+const loadUsers = async () => {
+  try {
+    const res = await apiFetch('/v1/users')
+    orgUsers.value = res.data?.data || res.data || []
+  } catch {
+    orgUsers.value = []
+  }
+}
+
+const openCreate = () => {
+  form.name = ''
+  form.description = ''
+  formError.value = ''
+  formOpen.value = true
+}
+
+const createProgramme = async () => {
+  saving.value = true
+  formError.value = ''
+  try {
+    await apiFetch('/v1/programmes', { method: 'POST', body: { ...form } })
+    formOpen.value = false
+    await load()
+  } catch (error) {
+    formError.value = error?.data?.message || 'Vérifiez les champs du formulaire.'
+  } finally {
+    saving.value = false
+  }
+}
+
+const openMembersModal = (prog) => {
+  membersModalProgramme.value = prog
+  memberSelection.value = (prog.members || []).map(m => m.id)
+}
+
+const saveMembers = async () => {
+  savingMembers.value = true
+  try {
+    await apiFetch(`/v1/programmes/${membersModalProgramme.value.id}/members`, {
+      method: 'PUT',
+      body: { user_ids: memberSelection.value },
+    })
+    membersModalProgramme.value = null
+    await load()
+  } finally {
+    savingMembers.value = false
+  }
+}
+
+const openKpisModal = async (prog) => {
+  kpisModalProgramme.value = prog
+  loadingKpis.value = true
+  try {
+    const res = await apiFetch(`/v1/programmes/${prog.id}/kpis/aggregated`)
+    programmeKpis.value = res
+  } catch {
+    programmeKpis.value = { data: [], programme_realisation_rate: 0, projects_count: 0, kpis_count: 0 }
+  } finally {
+    loadingKpis.value = false
+  }
+}
+
+onMounted(async () => {
+  await Promise.all([load(), loadUsers()])
+})
 </script>
 
 <style scoped>
@@ -109,7 +265,23 @@ const programmes = [
   to { opacity: 1; transform: translateY(0); }
 }
 
-.grid > div {
+.grid > .card {
   animation: slideUpFade 0.6s cubic-bezier(0.2, 0, 0, 1) both;
+}
+
+.quick-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.45);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 50;
+}
+.quick-modal {
+  width: 100%;
+  max-width: 440px;
+  margin: 16px;
+  background: #ffffff;
 }
 </style>

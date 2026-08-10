@@ -1,43 +1,65 @@
 import 'package:flutter/material.dart';
+import '../core/services/api_client.dart';
 import '../core/theme/app_theme.dart';
+import '../core/widgets/app_ui.dart';
 
-class RisksScreen extends StatelessWidget {
+class RisksScreen extends StatefulWidget {
   const RisksScreen({super.key});
 
-  Widget _buildRiskCard(String title, String level, String description) {
-    final isHigh = level.toLowerCase() == 'élevé';
-    final color = isHigh ? AppColors.error : Colors.orange;
+  @override
+  State<RisksScreen> createState() => _RisksScreenState();
+}
 
-    return Container(
-      margin: const EdgeInsets.only(bottom: 16),
-      padding: const EdgeInsets.all(16),
-      decoration: BoxDecoration(
-        color: AppColors.surface,
-        borderRadius: BorderRadius.circular(16),
-        border: Border.all(color: AppColors.outline, width: 0.5),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-            children: [
-              Expanded(child: Text(title, style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 16))),
-              Container(
-                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-                decoration: BoxDecoration(
-                  color: color.withAlpha(26),
-                  borderRadius: BorderRadius.circular(8),
-                ),
-                child: Text(level, style: TextStyle(color: color, fontSize: 12, fontWeight: FontWeight.bold)),
-              ),
-            ],
-          ),
-          const SizedBox(height: 8),
-          Text(description, style: const TextStyle(color: AppColors.textSecondary, fontSize: 14)),
-        ],
-      ),
-    );
+class _RisksScreenState extends State<RisksScreen> {
+  List<Map<String, dynamic>> _risks = [];
+  bool _loading = true;
+  String? _error;
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  Future<void> _load() async {
+    setState(() {
+      _loading = true;
+      _error = null;
+    });
+
+    try {
+      final res = await ApiClient.instance.get('/v1/projects') as Map<String, dynamic>;
+      final projects = ((res['data'] as List?) ?? []).cast<Map<String, dynamic>>();
+
+      final perProject = await Future.wait(projects.map((p) async {
+        try {
+          final r = await ApiClient.instance.get('/v1/projects/${p['id']}/risks') as Map<String, dynamic>;
+          final risks = ((r['data'] as List?) ?? []).cast<Map<String, dynamic>>();
+          return risks.map((risk) => {...risk, 'project_name': p['name']}).toList();
+        } catch (_) {
+          return <Map<String, dynamic>>[];
+        }
+      }));
+
+      final merged = perProject.expand((r) => r).toList()
+        ..sort((a, b) => ((b['score'] as num?) ?? 0).compareTo((a['score'] as num?) ?? 0));
+
+      if (!mounted) return;
+      setState(() => _risks = merged);
+    } on ApiException catch (e) {
+      setState(() => _error = e.message);
+    } catch (_) {
+      setState(() => _error = 'Impossible de charger les risques.');
+    } finally {
+      if (mounted) setState(() => _loading = false);
+    }
+  }
+
+  (String, Color) _levelInfo(num score) {
+    if (score >= 20) return ('Critique', AppColors.error);
+    if (score >= 15) return ('Élevé', AppColors.error);
+    if (score >= 8) return ('Moyen', AppColors.tertiary);
+    return ('Faible', AppColors.secondary);
   }
 
   @override
@@ -48,11 +70,46 @@ class RisksScreen extends StatelessWidget {
         backgroundColor: AppColors.surface,
         scrolledUnderElevation: 0,
       ),
-      body: ListView(
-        padding: const EdgeInsets.all(16),
+      body: RefreshIndicator(
+        onRefresh: _load,
+        color: AppColors.brandTeal,
+        child: _loading
+            ? const Center(child: CircularProgressIndicator(color: AppColors.brandTeal))
+            : ListView(
+                padding: const EdgeInsets.all(16),
+                children: [
+                  if (_error != null)
+                    ErrorBanner(_error!)
+                  else if (_risks.isEmpty)
+                    const EmptyState(icon: Icons.shield_outlined, message: 'Aucun risque identifié.')
+                  else
+                    for (final risk in _risks) _buildRiskCard(risk),
+                ],
+              ),
+      ),
+    );
+  }
+
+  Widget _buildRiskCard(Map<String, dynamic> risk) {
+    final score = (risk['score'] as num?) ?? 0;
+    final (levelLabel, color) = _levelInfo(score);
+
+    return AppCard(
+      margin: const EdgeInsets.only(bottom: 16),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          _buildRiskCard('Retard de livraison', 'Élevé', 'Les matériaux pour le projet Forage accusent un retard de 2 semaines.'),
-          _buildRiskCard('Dépassement de budget', 'Moyen', 'Surcoût logistique prévu sur la région Nord.'),
+          Row(
+            children: [
+              IconChip(icon: Icons.shield_outlined, color: color, size: 36, iconSize: 17),
+              const SizedBox(width: 12),
+              Expanded(child: Text(risk['project_name'] as String? ?? '', style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 16))),
+              const SizedBox(width: 8),
+              StatusPill(label: levelLabel, color: color),
+            ],
+          ),
+          const SizedBox(height: 10),
+          Text(risk['description'] as String? ?? '', style: const TextStyle(color: AppColors.textSecondary, fontSize: 14)),
         ],
       ),
     );

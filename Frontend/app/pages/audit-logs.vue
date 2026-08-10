@@ -2,10 +2,12 @@
   <div class="p-6 md:p-8 space-y-6 antialiased">
     <div class="flex items-center justify-between mb-8">
       <div>
-        <h1 class="text-3xl font-bold text-gray-900" style="text-wrap: balance;">Logs d'Audit</h1>
-        <p class="text-sm text-gray-500 mt-1" style="text-wrap: pretty;">Historique complet des actions système à des fins de traçabilité et de sécurité.</p>
+        <h1 class="text-3xl font-bold text-on-surface" style="text-wrap: balance;">Logs d'Audit</h1>
+        <p class="text-sm mt-1" style="color:#8a9099;text-wrap: pretty;">
+          {{ isSuperAdmin ? "Historique de connexions de toute l'organisation." : 'Historique de vos connexions.' }}
+        </p>
       </div>
-      <button class="flex items-center gap-2 bg-gray-100 text-gray-900 text-sm font-semibold px-4 py-2 rounded-lg hover:bg-gray-200 transition-colors active:scale-[0.96] shadow-sm min-h-[40px] min-w-[40px]">
+      <button class="btn-secondary">
         <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
           <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4" />
         </svg>
@@ -13,49 +15,37 @@
       </button>
     </div>
 
-    <div class="bg-white rounded-3xl shadow-sm overflow-hidden border border-transparent">
-      <div class="px-6 py-4 border-b border-gray-100 flex gap-4">
-        <input type="text" placeholder="Rechercher dans les logs..." class="flex-1 bg-gray-50 border-none rounded-xl px-4 py-2 text-sm focus:ring-0 text-gray-900 min-h-[40px]">
-        <button class="bg-gray-50 text-gray-600 px-4 py-2 rounded-xl text-sm font-medium hover:bg-gray-100 active:scale-[0.96] transition-colors min-h-[40px]">
-          Filtrer
-        </button>
-      </div>
-      
+    <div class="table-container">
       <div class="overflow-x-auto">
         <table class="w-full text-left">
           <thead>
-            <tr class="bg-gray-50">
-              <th class="px-6 py-4 text-xs font-semibold text-gray-500 uppercase tracking-wider">Date & Heure</th>
-              <th class="px-6 py-4 text-xs font-semibold text-gray-500 uppercase tracking-wider">Utilisateur</th>
-              <th class="px-6 py-4 text-xs font-semibold text-gray-500 uppercase tracking-wider">Action</th>
-              <th class="px-6 py-4 text-xs font-semibold text-gray-500 uppercase tracking-wider">Entité</th>
-              <th class="px-6 py-4 text-xs font-semibold text-gray-500 uppercase tracking-wider">Adresse IP</th>
+            <tr>
+              <th class="table-header">Date & Heure</th>
+              <th v-if="isSuperAdmin" class="table-header">Utilisateur</th>
+              <th class="table-header">Action</th>
+              <th class="table-header">Adresse IP</th>
             </tr>
           </thead>
-          <tbody class="divide-y divide-gray-100">
-            <tr v-for="(log, idx) in auditLogs" :key="log.id" 
-                class="hover:bg-gray-50 transition-colors"
+          <tbody>
+            <tr v-if="loading">
+              <td class="px-6 py-4 text-sm" :colspan="isSuperAdmin ? 4 : 3" style="color:#8a9099">Chargement...</td>
+            </tr>
+            <tr v-else-if="!logs.length">
+              <td class="px-6 py-4 text-sm" :colspan="isSuperAdmin ? 4 : 3" style="color:#8a9099">Aucune activité enregistrée.</td>
+            </tr>
+            <tr v-for="(log, idx) in logs" :key="log.id"
+                v-else
+                class="table-row"
                 :style="{ animationDelay: `${idx * 30}ms` }">
-              <td class="px-6 py-4 text-sm text-gray-900 tabular-nums font-medium whitespace-nowrap">{{ log.timestamp }}</td>
-              <td class="px-6 py-4 text-sm text-gray-600">
-                <span class="font-bold text-gray-900">{{ log.user }}</span>
-                <span class="text-xs text-gray-400 block tabular-nums">{{ log.role }}</span>
+              <td class="px-6 py-4 text-sm text-on-surface tabular-nums font-medium whitespace-nowrap">{{ formatDate(log.created_at) }}</td>
+              <td v-if="isSuperAdmin" class="px-6 py-4 text-sm" style="color:#8a9099">
+                <span class="font-bold text-on-surface">{{ log.user?.name || '—' }}</span>
+                <span class="text-xs block" style="color:#8a9099">{{ log.user?.email }}</span>
               </td>
               <td class="px-6 py-4">
-                <span :class="[
-                  'text-xs font-bold px-2 py-1 rounded-md uppercase tracking-wide',
-                  log.action === 'CREATE' ? 'bg-brand-teal/10 text-brand-teal' :
-                  log.action === 'UPDATE' ? 'bg-blue-100 text-blue-700' :
-                  log.action === 'DELETE' ? 'bg-[#ba1a1a]/10 text-[#ba1a1a]' :
-                  'bg-gray-200 text-gray-700'
-                ]">
-                  {{ log.action }}
-                </span>
+                <span :class="['badge', actionBadgeClass(log.action)]">{{ actionLabel(log.action) }}</span>
               </td>
-              <td class="px-6 py-4 text-sm text-gray-900" style="text-wrap: pretty;">
-                {{ log.details }}
-              </td>
-              <td class="px-6 py-4 text-xs text-gray-400 tabular-nums font-mono">{{ log.ip }}</td>
+              <td class="px-6 py-4 text-xs tabular-nums font-mono" style="color:#8a9099">{{ log.ip_address }}</td>
             </tr>
           </tbody>
         </table>
@@ -65,15 +55,51 @@
 </template>
 
 <script setup>
+import { ref, computed, onMounted } from 'vue'
+
 definePageMeta({ layout: 'default' })
 
-const auditLogs = [
-  { id: 101, timestamp: '2026-02-14 14:32:01', user: 'Admin System', role: 'Super Admin', action: 'UPDATE', details: 'Modification des paramètres du programme Rural', ip: '192.168.1.45' },
-  { id: 102, timestamp: '2026-02-14 13:15:44', user: 'Kofi A.', role: 'Chef de Projet', action: 'CREATE', details: 'Création d\'une nouvelle activité : Forage puits N°2', ip: '10.0.0.12' },
-  { id: 103, timestamp: '2026-02-14 11:05:22', user: 'Sarah T.', role: 'RH', action: 'DELETE', details: 'Suppression du compte utilisateur externe', ip: '192.168.1.88' },
-  { id: 104, timestamp: '2026-02-14 09:45:10', user: 'Amina K.', role: 'Responsable', action: 'LOGIN', details: 'Connexion réussie', ip: '172.16.0.4' },
-  { id: 105, timestamp: '2026-02-13 16:20:00', user: 'Admin System', role: 'Super Admin', action: 'EXPORT', details: 'Exportation du rapport Bilan Trimestriel Q1', ip: '192.168.1.45' },
-]
+const { currentUser, me } = useAuth()
+
+const logs = ref([])
+const loading = ref(true)
+const isSuperAdmin = computed(() => currentUser.value?.role === 'super_admin')
+
+const actionLabel = (action) => ({
+  login: 'Connexion',
+  logout: 'Déconnexion',
+  login_failed: 'Échec de connexion',
+}[action] || action)
+
+const actionBadgeClass = (action) => ({
+  login: 'badge-success',
+  logout: 'badge-neutral',
+  login_failed: 'badge-error',
+}[action] || 'badge-neutral')
+
+const formatDate = (value) => value ? new Date(value).toLocaleString('fr-FR') : ''
+
+const loadLogs = async () => {
+  loading.value = true
+  try {
+    const endpoint = isSuperAdmin.value
+      ? `/v1/organisations/${currentUser.value.organisation.id}/audit-logs`
+      : '/v1/auth/audit-logs'
+    const res = await apiFetch(endpoint)
+    logs.value = res.data || []
+  } catch {
+    logs.value = []
+  } finally {
+    loading.value = false
+  }
+}
+
+onMounted(async () => {
+  if (!currentUser.value) {
+    await me().catch(() => {})
+  }
+  await loadLogs()
+})
 </script>
 
 <style scoped>

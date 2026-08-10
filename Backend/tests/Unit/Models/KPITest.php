@@ -46,6 +46,59 @@ class KPITest extends BaseTestCase
     }
 
     /**
+     * Priority 6: threshold = 70% - (risk_score / 10), clamped to [50%, 70%].
+     * A project's risk_score of 0 (the default) keeps the original fixed
+     * 70% bar — the two tests above rely on exactly that.
+     */
+    public function test_on_track_threshold_lowers_as_project_risk_score_increases(): void
+    {
+        $highRiskProject = Project::factory()->create(['risk_score' => 100]);
+        // 65% performance: below the fixed 70% bar, but above the
+        // risk-adjusted threshold of 70 - (100/10) = 60%.
+        $kpi = KPI::factory()->create([
+            'project_id' => $highRiskProject->id,
+            'target_value' => 100,
+            'current_value' => 65,
+        ]);
+
+        $this->assertTrue($kpi->isOnTrack());
+    }
+
+    public function test_on_track_threshold_never_drops_below_the_50_percent_floor(): void
+    {
+        // risk_score capped at 100 in practice, but the clamp is defensive:
+        // 70 - (400/10) = 30, which must still floor at 50, not go negative.
+        $project = Project::factory()->create(['risk_score' => 400]);
+        $kpi = KPI::factory()->create([
+            'project_id' => $project->id,
+            'target_value' => 100,
+            'current_value' => 55,
+        ]);
+
+        $this->assertTrue($kpi->isOnTrack());
+
+        $kpiBelowFloor = KPI::factory()->create([
+            'project_id' => $project->id,
+            'target_value' => 100,
+            'current_value' => 45,
+        ]);
+
+        $this->assertFalse($kpiBelowFloor->isOnTrack());
+    }
+
+    public function test_zero_risk_score_keeps_the_original_70_percent_bar(): void
+    {
+        $project = Project::factory()->create(['risk_score' => 0]);
+        $kpi = KPI::factory()->create([
+            'project_id' => $project->id,
+            'target_value' => 100,
+            'current_value' => 65,
+        ]);
+
+        $this->assertFalse($kpi->isOnTrack());
+    }
+
+    /**
      * Test KPI with zero target value
      */
     public function test_calculate_performance_zero_target(): void

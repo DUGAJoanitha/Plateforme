@@ -22,6 +22,7 @@ class UserResource extends JsonResource
             'phone' => $this->phone,
             'bio' => $this->bio,
             'avatar_url' => $this->avatar_url,
+            'notification_preferences' => $this->notification_preferences,
             'is_active' => $this->is_active,
             'two_factor_enabled' => $this->two_factor_enabled,
             'last_login_at' => $this->last_login_at,

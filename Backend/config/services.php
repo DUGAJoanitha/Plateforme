@@ -31,4 +31,15 @@ return [
         ],
     ],
 
+    // Module IA (AIService) — Gemini est essayé en priorité s'il est configuré,
+    // avec repli sur OpenAI, puis sur le mode "rule-based" si aucune clé n'est présente.
+    'gemini' => [
+        'key' => env('GOOGLE_GEMINI_API_KEY'),
+        'model' => env('GEMINI_MODEL', 'gemini-flash-latest'),
+    ],
+
+    'openai' => [
+        'key' => env('OPENAI_API_KEY'),
+    ],
+
 ];

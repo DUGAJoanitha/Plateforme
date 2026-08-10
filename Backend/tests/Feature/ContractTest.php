@@ -6,6 +6,7 @@ use App\Models\Organisation;
 use App\Models\Project;
 use App\Models\User;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Laravel\Sanctum\Sanctum;
 use Tests\TestCase;
 
 class ContractTest extends TestCase
@@ -18,7 +19,8 @@ class ContractTest extends TestCase
         $user = User::factory()->create(['org_id' => $org->id, 'role' => 'coordinator']);
         Project::factory()->count(3)->create(['org_id' => $org->id]);
 
-        $response = $this->actingAs($user)->getJson('/api/v1/projects');
+        Sanctum::actingAs($user, ['*']);
+        $response = $this->getJson('/api/v1/projects');
         $response->assertStatus(200);
 
         // Strict JSON structure contract validation

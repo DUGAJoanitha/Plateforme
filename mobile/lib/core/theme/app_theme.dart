@@ -1,41 +1,69 @@
 import 'package:flutter/material.dart';
 
+/// NEXOVA palette — mirrors Frontend/tailwind.config.ts exactly (Marine/
+/// Turquoise/Noir) so the mobile app reads as the same product as the web
+/// app. Identifiers below (brandTeal, tertiary...) are kept from the
+/// original "Organic Elegance" naming to avoid a 275-call-site rename across
+/// every screen — only the underlying hex values changed to the current
+/// palette.
 class AppColors {
-  static const Color brandTeal = Color(0xFF0F8C95);
-  static const Color brandTealVariant = Color(0xFF14B8C4);
-  static const Color background = Color(0xFFE9EEF2);
+  static const Color brandTeal = Color(0xFF0B1A2B); // primary (Marine/noir-bleuté)
+  static const Color brandTealVariant = Color(0xFF0B1A2B); // no distinct second shade in this palette — same as primary
+  static const Color secondary = Color(0xFF1FB6C9); // Turquoise (accent)
+  static const Color tertiary = Color(0xFF8A9099); // Gris moyen (texte secondaire)
+  static const Color background = Color(0xFFFFFFFF); // Fond (blanc)
   static const Color surface = Color(0xFFFFFFFF);
-  static const Color textPrimary = Color(0xFF1F2937);
-  static const Color textSecondary = Color(0xFF6B7280);
-  static const Color outline = Color(0xFFD9E1E7);
+  static const Color surfaceContainerLow = Color(0xFFFFFFFF);
+  static const Color textPrimary = Color(0xFF0B1A2B); // Marine/noir-bleuté — pas de noir pur distinct dans cette palette
+  static const Color textSecondary = Color(0xFF8A9099); // Gris moyen
+  static const Color outline = Color(0xFFE7E8EA); // Gris clair
   static const Color error = Color(0xFFBA1A1A);
   static const Color errorContainer = Color(0xFFFFDAD6);
+
+  // Input fields — fond blanc net, bordure gris clair (mêmes tokens que
+  // .input-field côté web).
+  static const Color inputBackground = Color(0xFFFFFFFF);
+  static const Color inputBorder = Color(0xFFE7E8EA);
+
+  /// Subtle brand-tinted card shadow used throughout the app instead of a
+  /// plain black shadow — teinté Marine (au lieu de terracotta).
+  static List<BoxShadow> cardShadow({double opacity = 0.06, double blur = 14}) => [
+        BoxShadow(color: brandTeal.withValues(alpha: opacity), blurRadius: blur, offset: const Offset(0, 4)),
+      ];
 }
 
 class AppTheme {
+  static const String fontFamily = 'Hanken Grotesk';
+
   static ThemeData get lightTheme {
+    final baseTextTheme = ThemeData.light().textTheme.apply(fontFamily: fontFamily);
+
     return ThemeData(
       useMaterial3: true,
-      scaffoldBackgroundColor: AppColors.background,
+      // Matches the imported designs' body background (#f5f3ef) rather than
+      // the lighter card-surface tone.
+      scaffoldBackgroundColor: AppColors.surfaceContainerLow,
       colorScheme: ColorScheme.fromSeed(
         seedColor: AppColors.brandTeal,
         primary: AppColors.brandTeal,
+        secondary: AppColors.secondary,
+        tertiary: AppColors.tertiary,
         surface: AppColors.surface,
         error: AppColors.error,
       ),
-      fontFamily: 'Inter',
-      textTheme: const TextTheme(
-        displayLarge: TextStyle(color: AppColors.textPrimary, fontFeatures: [FontFeature.tabularFigures()]),
-        displayMedium: TextStyle(color: AppColors.textPrimary, fontFeatures: [FontFeature.tabularFigures()]),
-        displaySmall: TextStyle(color: AppColors.textPrimary, fontFeatures: [FontFeature.tabularFigures()]),
-        headlineMedium: TextStyle(color: AppColors.textPrimary, fontFeatures: [FontFeature.tabularFigures()]),
-        headlineSmall: TextStyle(color: AppColors.textPrimary, fontFeatures: [FontFeature.tabularFigures()]),
-        titleLarge: TextStyle(color: AppColors.textPrimary, fontFeatures: [FontFeature.tabularFigures()]),
-        titleMedium: TextStyle(color: AppColors.textPrimary, fontFeatures: [FontFeature.tabularFigures()]),
-        titleSmall: TextStyle(color: AppColors.textPrimary, fontFeatures: [FontFeature.tabularFigures()]),
-        bodyLarge: TextStyle(color: AppColors.textPrimary, fontFeatures: [FontFeature.tabularFigures()]),
-        bodyMedium: TextStyle(color: AppColors.textPrimary, fontFeatures: [FontFeature.tabularFigures()]),
-        bodySmall: TextStyle(color: AppColors.textSecondary, fontFeatures: [FontFeature.tabularFigures()]),
+      fontFamily: fontFamily,
+      textTheme: baseTextTheme.copyWith(
+        displayLarge: baseTextTheme.displayLarge?.copyWith(color: AppColors.textPrimary, fontFeatures: const [FontFeature.tabularFigures()]),
+        displayMedium: baseTextTheme.displayMedium?.copyWith(color: AppColors.textPrimary, fontFeatures: const [FontFeature.tabularFigures()]),
+        displaySmall: baseTextTheme.displaySmall?.copyWith(color: AppColors.textPrimary, fontFeatures: const [FontFeature.tabularFigures()]),
+        headlineMedium: baseTextTheme.headlineMedium?.copyWith(color: AppColors.textPrimary, fontFeatures: const [FontFeature.tabularFigures()]),
+        headlineSmall: baseTextTheme.headlineSmall?.copyWith(color: AppColors.textPrimary, fontFeatures: const [FontFeature.tabularFigures()]),
+        titleLarge: baseTextTheme.titleLarge?.copyWith(color: AppColors.textPrimary, fontFeatures: const [FontFeature.tabularFigures()]),
+        titleMedium: baseTextTheme.titleMedium?.copyWith(color: AppColors.textPrimary, fontFeatures: const [FontFeature.tabularFigures()]),
+        titleSmall: baseTextTheme.titleSmall?.copyWith(color: AppColors.textPrimary, fontFeatures: const [FontFeature.tabularFigures()]),
+        bodyLarge: baseTextTheme.bodyLarge?.copyWith(color: AppColors.textPrimary, fontFeatures: const [FontFeature.tabularFigures()]),
+        bodyMedium: baseTextTheme.bodyMedium?.copyWith(color: AppColors.textPrimary, fontFeatures: const [FontFeature.tabularFigures()]),
+        bodySmall: baseTextTheme.bodySmall?.copyWith(color: AppColors.textSecondary, fontFeatures: const [FontFeature.tabularFigures()]),
       ),
       elevatedButtonTheme: ElevatedButtonThemeData(
         style: ElevatedButton.styleFrom(

@@ -1,0 +1,377 @@
+import 'package:flutter/material.dart';
+import 'package:image_picker/image_picker.dart';
+
+import '../core/services/api_client.dart';
+import '../core/services/finance_service.dart';
+import '../core/theme/app_theme.dart';
+
+/// "Soumettre une dépense" — mirrors Frontend/app/pages/finance.vue's own
+/// submission form. Reachable from FinanceScreen's FAB for any role
+/// ExpensePolicy::create allows (coordinator/se_manager/super_admin/
+/// field_agent) — validation/rejection stays accountant-only and has no
+/// mobile UI at all, this app's mobile surface being field-agent-first.
+class ExpenseSubmissionScreen extends StatefulWidget {
+  const ExpenseSubmissionScreen({super.key});
+
+  @override
+  State<ExpenseSubmissionScreen> createState() =>
+      _ExpenseSubmissionScreenState();
+}
+
+class _ExpenseSubmissionScreenState extends State<ExpenseSubmissionScreen> {
+  final _picker = ImagePicker();
+  final _amountController = TextEditingController();
+  final _descriptionController = TextEditingController();
+
+  List<Map<String, dynamic>> _projects = [];
+  List<Map<String, dynamic>> _budgetLines = [];
+  int? _selectedProjectId;
+  int? _selectedBudgetLineId;
+  String? _proofPath;
+
+  bool _loadingProjects = true;
+  bool _loadingBudgetLines = false;
+  bool _submitting = false;
+  String? _error;
+
+  @override
+  void initState() {
+    super.initState();
+    _loadProjects();
+  }
+
+  @override
+  void dispose() {
+    _amountController.dispose();
+    _descriptionController.dispose();
+    super.dispose();
+  }
+
+  Future<void> _loadProjects() async {
+    setState(() => _loadingProjects = true);
+    try {
+      final res =
+          await ApiClient.instance.get('/v1/projects') as Map<String, dynamic>;
+      final projects = ((res['data'] as List?) ?? [])
+          .cast<Map<String, dynamic>>();
+      if (!mounted) return;
+      setState(() {
+        _projects = projects;
+        _selectedProjectId = projects.isNotEmpty
+            ? projects.first['id'] as int
+            : null;
+      });
+      if (_selectedProjectId != null) {
+        await _loadBudgetLines(_selectedProjectId!);
+      }
+    } catch (_) {
+      if (mounted) {
+        setState(() => _error = 'Impossible de charger les projets.');
+      }
+    } finally {
+      if (mounted) setState(() => _loadingProjects = false);
+    }
+  }
+
+  Future<void> _loadBudgetLines(int projectId) async {
+    setState(() {
+      _loadingBudgetLines = true;
+      _budgetLines = [];
+      _selectedBudgetLineId = null;
+    });
+    try {
+      final lines = await FinanceService.instance.listBudgetLines(projectId);
+      if (!mounted) return;
+      setState(() {
+        _budgetLines = lines;
+        _selectedBudgetLineId = lines.isNotEmpty
+            ? lines.first['id'] as int
+            : null;
+      });
+    } catch (_) {
+      if (mounted) setState(() => _budgetLines = []);
+    } finally {
+      if (mounted) setState(() => _loadingBudgetLines = false);
+    }
+  }
+
+  Future<void> _pickProof(ImageSource source) async {
+    try {
+      final photo = await _picker.pickImage(
+        source: source,
+        maxWidth: 1600,
+        imageQuality: 85,
+      );
+      if (photo != null) setState(() => _proofPath = photo.path);
+    } catch (_) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text("Impossible d'accéder à la caméra/galerie."),
+          ),
+        );
+      }
+    }
+  }
+
+  Future<void> _submit() async {
+    if (_submitting) return;
+
+    final amount = double.tryParse(_amountController.text.replaceAll(',', '.'));
+    if (_selectedProjectId == null || _selectedBudgetLineId == null) {
+      setState(
+        () => _error = 'Sélectionnez un projet et une ligne budgétaire.',
+      );
+      return;
+    }
+    if (amount == null || amount <= 0) {
+      setState(() => _error = 'Indiquez un montant valide.');
+      return;
+    }
+    if (_descriptionController.text.trim().isEmpty) {
+      setState(() => _error = 'Décrivez la dépense.');
+      return;
+    }
+
+    setState(() {
+      _submitting = true;
+      _error = null;
+    });
+
+    try {
+      await FinanceService.instance.submitExpense(
+        projectId: _selectedProjectId!,
+        budgetLineId: _selectedBudgetLineId!,
+        amount: amount,
+        description: _descriptionController.text.trim(),
+        proofFilePath: _proofPath,
+      );
+      if (!mounted) return;
+      Navigator.of(context).pop(true);
+    } on ApiException catch (e) {
+      setState(() => _error = e.message);
+    } catch (_) {
+      setState(
+        () => _error = "Impossible d'envoyer cette dépense — réessayez.",
+      );
+    } finally {
+      if (mounted) setState(() => _submitting = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text(
+          'Nouvelle dépense',
+          style: TextStyle(fontWeight: FontWeight.bold),
+        ),
+        backgroundColor: AppColors.surface,
+        scrolledUnderElevation: 0,
+      ),
+      body: _loadingProjects
+          ? const Center(
+              child: CircularProgressIndicator(color: AppColors.brandTeal),
+            )
+          : ListView(
+              padding: const EdgeInsets.all(16),
+              children: [
+                if (_error != null)
+                  Container(
+                    margin: const EdgeInsets.only(bottom: 16),
+                    padding: const EdgeInsets.all(16),
+                    decoration: BoxDecoration(
+                      color: AppColors.errorContainer,
+                      borderRadius: BorderRadius.circular(16),
+                    ),
+                    child: Text(
+                      _error!,
+                      style: const TextStyle(color: AppColors.error),
+                    ),
+                  ),
+                const Text(
+                  'Projet',
+                  style: TextStyle(fontWeight: FontWeight.bold, fontSize: 14),
+                ),
+                const SizedBox(height: 8),
+                if (_projects.isEmpty)
+                  const Text(
+                    'Aucun projet disponible.',
+                    style: TextStyle(color: AppColors.textSecondary),
+                  )
+                else
+                  DropdownButtonFormField<int>(
+                    initialValue: _selectedProjectId,
+                    decoration: InputDecoration(
+                      border: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(12),
+                      ),
+                      filled: true,
+                      fillColor: AppColors.surface,
+                    ),
+                    items: _projects
+                        .map(
+                          (p) => DropdownMenuItem(
+                            value: p['id'] as int,
+                            child: Text(p['name'] as String),
+                          ),
+                        )
+                        .toList(),
+                    onChanged: (id) {
+                      if (id == null) return;
+                      setState(() => _selectedProjectId = id);
+                      _loadBudgetLines(id);
+                    },
+                  ),
+                const SizedBox(height: 20),
+                const Text(
+                  'Ligne budgétaire',
+                  style: TextStyle(fontWeight: FontWeight.bold, fontSize: 14),
+                ),
+                const SizedBox(height: 8),
+                if (_loadingBudgetLines)
+                  const Center(
+                    child: CircularProgressIndicator(
+                      color: AppColors.brandTeal,
+                    ),
+                  )
+                else if (_budgetLines.isEmpty)
+                  const Text(
+                    'Aucune ligne budgétaire pour ce projet.',
+                    style: TextStyle(color: AppColors.textSecondary),
+                  )
+                else
+                  DropdownButtonFormField<int>(
+                    initialValue: _selectedBudgetLineId,
+                    decoration: InputDecoration(
+                      border: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(12),
+                      ),
+                      filled: true,
+                      fillColor: AppColors.surface,
+                    ),
+                    items: _budgetLines
+                        .map(
+                          (b) => DropdownMenuItem(
+                            value: b['id'] as int,
+                            child: Text(
+                              '${b['category']} · ${b['balance']} FCFA disponible',
+                            ),
+                          ),
+                        )
+                        .toList(),
+                    onChanged: (id) =>
+                        setState(() => _selectedBudgetLineId = id),
+                  ),
+                const SizedBox(height: 20),
+                const Text(
+                  'Montant (FCFA)',
+                  style: TextStyle(fontWeight: FontWeight.bold, fontSize: 14),
+                ),
+                const SizedBox(height: 8),
+                TextField(
+                  controller: _amountController,
+                  keyboardType: const TextInputType.numberWithOptions(
+                    decimal: true,
+                  ),
+                  decoration: InputDecoration(
+                    border: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(12),
+                    ),
+                    filled: true,
+                    fillColor: AppColors.surface,
+                    hintText: 'ex: 15000',
+                  ),
+                ),
+                const SizedBox(height: 20),
+                const Text(
+                  'Description',
+                  style: TextStyle(fontWeight: FontWeight.bold, fontSize: 14),
+                ),
+                const SizedBox(height: 8),
+                TextField(
+                  controller: _descriptionController,
+                  maxLines: 3,
+                  decoration: InputDecoration(
+                    border: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(12),
+                    ),
+                    filled: true,
+                    fillColor: AppColors.surface,
+                    hintText: 'ex: Transport vers le site de collecte',
+                  ),
+                ),
+                const SizedBox(height: 20),
+                const Text(
+                  'Justificatif (optionnel)',
+                  style: TextStyle(fontWeight: FontWeight.bold, fontSize: 14),
+                ),
+                const SizedBox(height: 8),
+                if (_proofPath != null)
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 8),
+                    child: Row(
+                      children: [
+                        Expanded(
+                          child: Text(
+                            _proofPath!.split('/').last,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              fontSize: 12,
+                              color: AppColors.textSecondary,
+                            ),
+                          ),
+                        ),
+                        IconButton(
+                          icon: const Icon(Icons.close, size: 18),
+                          onPressed: () => setState(() => _proofPath = null),
+                        ),
+                      ],
+                    ),
+                  ),
+                Row(
+                  children: [
+                    Expanded(
+                      child: OutlinedButton.icon(
+                        onPressed: () => _pickProof(ImageSource.camera),
+                        icon: const Icon(Icons.camera_alt_outlined, size: 18),
+                        label: const Text('Photo'),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: OutlinedButton.icon(
+                        onPressed: () => _pickProof(ImageSource.gallery),
+                        icon: const Icon(
+                          Icons.photo_library_outlined,
+                          size: 18,
+                        ),
+                        label: const Text('Galerie'),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 28),
+                SizedBox(
+                  width: double.infinity,
+                  child: ElevatedButton(
+                    style: ElevatedButton.styleFrom(
+                      backgroundColor: AppColors.brandTeal,
+                      padding: const EdgeInsets.symmetric(vertical: 16),
+                    ),
+                    onPressed: _submitting ? null : _submit,
+                    child: Text(
+                      _submitting ? 'Envoi...' : 'Soumettre la dépense',
+                      style: const TextStyle(
+                        color: Colors.white,
+                        fontWeight: FontWeight.bold,
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+    );
+  }
+}

@@ -2,25 +2,51 @@
 
 namespace App\Http\Controllers\Api;
 
+use App\Concerns\AuthorizesOrganisation;
 use App\Http\Resources\KPIResource;
+use App\Jobs\GenerateKpiSuggestionsJob;
 use App\Models\KPI;
 use App\Models\KPIMeasure;
+use App\Models\KpiSuggestion;
 use App\Models\Project;
+use App\Services\AIService;
+use App\Services\NotificationService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Validation\Rule;
 
 class KPIController extends \App\Http\Controllers\Controller
 {
+    use AuthorizesOrganisation;
+
+    public function __construct(private readonly NotificationService $notifications)
+    {
+    }
+
     /**
      * Get all KPIs for a project
      */
-    public function index(Project $project): JsonResponse
+    public function index(Request $request, Project $project): JsonResponse
     {
         $this->authorizeProject($project);
+        $this->authorize('viewAny', KPI::class);
 
-        $kpis = $project->kpis()
-            ->with('measures')
-            ->get();
+        $query = $project->kpis()->with(['measures', 'budgetLine']);
+
+        // field_agent only ever sees KPIs linked (via a FieldForm) to a
+        // submission tied to one of their assigned activities — see KPIPolicy.
+        if ($request->user()->role === 'field_agent') {
+            $userId = $request->user()->id;
+            $query->whereHas(
+                'fieldForms.submissions.activity',
+                fn ($q) => $q->where(function ($q2) use ($userId) {
+                    $q2->where('responsible_id', $userId)
+                        ->orWhereHas('assignees', fn ($q3) => $q3->where('users.id', $userId));
+                })
+            );
+        }
+
+        $kpis = $query->get();
 
         return response()->json([
             'data' => KPIResource::collection($kpis),
@@ -33,17 +59,50 @@ class KPIController extends \App\Http\Controllers\Controller
     public function store(Request $request, Project $project): JsonResponse
     {
         $this->authorizeProject($project);
+        $this->authorize('create', KPI::class);
 
         $validated = $request->validate([
             'name' => 'required|string|max:255',
             'description' => 'nullable|string',
-            'target_value' => 'required|numeric|min:0',
+            'type' => 'nullable|in:project,financial,activity',
+            'budget_line_id' => ['nullable', Rule::exists('budget_lines', 'id')->where('project_id', $project->id)],
+            // Only meaningful for an 'activity' KPI — null tracks every
+            // activity in the project, same "null = project-wide aggregate"
+            // convention as budget_line_id.
+            'goal_id' => ['nullable', Rule::exists('goals', 'id')->where('project_id', $project->id)],
+            // Only required for a 'project' KPI — 'financial'/'activity' ones
+            // derive target_value/current_value/unit automatically instead (see below).
+            'target_value' => 'required_if:type,project|numeric|min:0',
             'baseline' => 'nullable|numeric',
-            'unit' => 'required|string|max:50',
+            'unit' => 'required_if:type,project|string|max:50',
             'frequency' => 'required|in:daily,weekly,monthly,quarterly,yearly',
         ]);
 
-        $kpi = $project->kpis()->create($validated);
+        $validated['type'] = $validated['type'] ?? 'project';
+
+        // A financial/activity KPI's target/current/unit are never typed by
+        // hand — they're overwritten immediately below by syncFromBudget()/
+        // syncFromActivities(), which need the row to already exist (they
+        // may log a measure).
+        if ($validated['type'] === 'financial') {
+            $validated['target_value'] = 0;
+            $validated['current_value'] = 0;
+            $validated['unit'] = 'FCFA';
+        } elseif ($validated['type'] === 'activity') {
+            $validated['target_value'] = 0;
+            $validated['current_value'] = 0;
+            $validated['unit'] = 'activités';
+        }
+
+        $kpi = $project->kpis()->create($validated)->refresh();
+
+        if ($kpi->type === 'financial') {
+            $kpi->syncFromBudget();
+            $kpi->refresh();
+        } elseif ($kpi->type === 'activity') {
+            $kpi->syncFromActivities();
+            $kpi->refresh();
+        }
 
         return response()->json([
             'message' => 'KPI created successfully',
@@ -58,17 +117,36 @@ class KPIController extends \App\Http\Controllers\Controller
     {
         $this->authorizeProject($project);
         if ($kpi->project_id !== $project->id) abort(404);
+        $this->authorize('update', $kpi);
 
         $validated = $request->validate([
             'name' => 'string|max:255',
             'description' => 'nullable|string',
+            // Re-targeting which budget line a financial KPI tracks (or back
+            // to null = whole project) — meaningless for a 'project' KPI.
+            'budget_line_id' => ['nullable', Rule::exists('budget_lines', 'id')->where('project_id', $project->id)],
+            // Same, for which goal an 'activity' KPI tracks.
+            'goal_id' => ['nullable', Rule::exists('goals', 'id')->where('project_id', $project->id)],
             'target_value' => 'numeric|min:0',
             'baseline' => 'nullable|numeric',
             'unit' => 'string|max:50',
             'frequency' => 'in:daily,weekly,monthly,quarterly,yearly',
         ]);
 
+        // A financial/activity KPI's target/current/unit stay derived
+        // automatically — never overwritten by hand, even via a general edit
+        // (type itself is immutable after creation: not accepted here at all).
+        if (in_array($kpi->type, ['financial', 'activity'], true)) {
+            unset($validated['target_value'], $validated['unit']);
+        }
+
         $kpi->update($validated);
+
+        if ($kpi->type === 'financial' && $request->has('budget_line_id')) {
+            $kpi->syncFromBudget();
+        } elseif ($kpi->type === 'activity' && $request->has('goal_id')) {
+            $kpi->syncFromActivities();
+        }
 
         return response()->json([
             'message' => 'KPI updated successfully',
@@ -83,6 +161,16 @@ class KPIController extends \App\Http\Controllers\Controller
     {
         $this->authorizeProject($project);
         if ($kpi->project_id !== $project->id) abort(404);
+        $this->authorize('addMeasure', $kpi);
+
+        // A financial/activity KPI's value is calculated automatically (from
+        // Finance, or from the linked goal's activities) — never entered by hand.
+        if ($kpi->type === 'financial') {
+            abort(422, "La valeur d'un KPI financier est calculée automatiquement depuis le module Finance — elle ne peut pas être saisie manuellement.");
+        }
+        if ($kpi->type === 'activity') {
+            abort(422, "La valeur d'un KPI d'activités est calculée automatiquement depuis les activités liées — elle ne peut pas être saisie manuellement.");
+        }
 
         $validated = $request->validate([
             'value' => 'required|numeric',
@@ -90,13 +178,30 @@ class KPIController extends \App\Http\Controllers\Controller
             'notes' => 'nullable|string',
         ]);
 
+        $wasOnTrack = $kpi->isOnTrack();
+
         $measure = $kpi->measures()->create([
             ...$validated,
+            'source' => 'manual',
             'collected_by' => $request->user()->id,
         ]);
 
-        // Update KPI current value with latest measure
-        $kpi->update(['current_value' => $measure->value]);
+        // Cumulative: this measure is an increment, current_value is the sum
+        // of every measure ever recorded (see recalculateCurrentValueFromMeasures()).
+        $kpi->recalculateCurrentValueFromMeasures();
+
+        // Notify on the transition into "on track" (target reached), not on every subsequent measure
+        if (!$wasOnTrack && $kpi->isOnTrack()) {
+            $this->notifications->notifyOrgRoles(
+                $project,
+                ['coordinator', 'se_manager'],
+                'kpi_milestone',
+                'Objectif KPI atteint',
+                "Le KPI \"{$kpi->name}\" du projet \"{$project->name}\" a atteint son objectif ({$kpi->current_value}/{$kpi->target_value} {$kpi->unit}).",
+                "/kpis?project={$project->id}&kpi={$kpi->id}",
+                ['kpi_id' => $kpi->id, 'project_id' => $project->id]
+            );
+        }
 
         return response()->json([
             'message' => 'Measurement added successfully',
@@ -114,6 +219,7 @@ class KPIController extends \App\Http\Controllers\Controller
     {
         $this->authorizeProject($project);
         if ($kpi->project_id !== $project->id) abort(404);
+        $this->authorize('view', $kpi);
 
         $query = $kpi->measures();
 
@@ -143,6 +249,7 @@ class KPIController extends \App\Http\Controllers\Controller
     {
         $this->authorizeProject($project);
         if ($kpi->project_id !== $project->id) abort(404);
+        $this->authorize('view', $kpi);
 
         $measures = $kpi->measures()->orderBy('collected_at')->get();
         $performance = $kpi->calculatePerformance();
@@ -179,25 +286,116 @@ class KPIController extends \App\Http\Controllers\Controller
     }
 
     /**
+     * GET /v1/projects/{project}/kpis/suggestions — read-only list of
+     * pending AI suggestions, safe on every page load (never regenerates).
+     */
+    public function suggestions(Project $project): JsonResponse
+    {
+        $this->authorizeProject($project);
+        $this->authorize('viewAny', KPI::class);
+
+        return response()->json([
+            'data' => KpiSuggestion::where('project_id', $project->id)->where('status', 'pending')->get(),
+        ]);
+    }
+
+    /**
+     * POST /v1/projects/{project}/kpis/generate-suggestions — also the
+     * "Régénérer" button. Clears previous *pending* suggestions first;
+     * accepted/rejected/modified ones are left alone as history.
+     */
+    public function generateSuggestions(Project $project, AIService $aiService): JsonResponse
+    {
+        $this->authorizeProject($project);
+        $this->authorize('create', KPI::class);
+
+        KpiSuggestion::where('project_id', $project->id)->where('status', 'pending')->delete();
+
+        try {
+            (new GenerateKpiSuggestionsJob($project->id))->handle($aiService);
+        } catch (\App\Exceptions\ProjectTypeRequiredException $e) {
+            abort(422, $e->getMessage());
+        }
+
+        return response()->json([
+            'data' => KpiSuggestion::where('project_id', $project->id)->where('status', 'pending')->get(),
+        ]);
+    }
+
+    /**
+     * POST /v1/kpi-suggestions/{suggestion}/accept — creates the real KPI
+     * ('project' type: manually/field-collection measured). Overriding any
+     * field marks the suggestion 'modified' instead of 'accepted'.
+     */
+    public function acceptSuggestion(Request $request, KpiSuggestion $suggestion): JsonResponse
+    {
+        $this->authorizeProject($suggestion->project);
+        $this->authorize('create', KPI::class);
+
+        if ($suggestion->status !== 'pending') {
+            abort(422, 'Cette suggestion a déjà été traitée.');
+        }
+
+        $validated = $request->validate([
+            'name' => 'nullable|string|max:255',
+            'unit' => 'nullable|string|max:50',
+            'target_value' => 'nullable|numeric|min:0',
+            'frequency' => 'nullable|in:daily,weekly,monthly,quarterly,yearly',
+        ]);
+
+        $final = [
+            'name' => $validated['name'] ?? $suggestion->name,
+            'unit' => $validated['unit'] ?? $suggestion->unit,
+            'target_value' => $validated['target_value'] ?? $suggestion->target_value,
+            'frequency' => $validated['frequency'] ?? 'monthly',
+        ];
+        $wasModified = $final['name'] !== $suggestion->name
+            || $final['unit'] !== $suggestion->unit
+            || (float) $final['target_value'] !== (float) $suggestion->target_value;
+
+        $kpi = $suggestion->project->kpis()->create([
+            ...$final,
+            'type' => 'project',
+            'description' => $suggestion->justification,
+        ])->refresh();
+
+        $suggestion->update(['status' => $wasModified ? 'modified' : 'accepted']);
+
+        return response()->json([
+            'message' => 'KPI créé à partir de la suggestion IA',
+            'data' => new KPIResource($kpi),
+        ], 201);
+    }
+
+    /**
+     * POST /v1/kpi-suggestions/{suggestion}/reject — nothing created.
+     */
+    public function rejectSuggestion(KpiSuggestion $suggestion): JsonResponse
+    {
+        $this->authorizeProject($suggestion->project);
+        $this->authorize('create', KPI::class);
+
+        if ($suggestion->status !== 'pending') {
+            abort(422, 'Cette suggestion a déjà été traitée.');
+        }
+
+        $suggestion->update(['status' => 'rejected']);
+
+        return response()->json(['message' => 'Suggestion rejetée']);
+    }
+
+    /**
      * Delete a KPI
      */
     public function destroy(Project $project, KPI $kpi): JsonResponse
     {
         $this->authorizeProject($project);
         if ($kpi->project_id !== $project->id) abort(404);
+        $this->authorize('delete', $kpi);
 
         $kpi->delete();
 
         return response()->json(['message' => 'KPI deleted successfully']);
     }
 
-    /**
-     * Authorize project access
-     */
-    private function authorizeProject(Project $project): void
-    {
-        if ($project->org_id !== auth()->user()->org_id && auth()->user()->role !== 'super_admin') {
-            abort(403, 'Unauthorized access');
-        }
-    }
 }

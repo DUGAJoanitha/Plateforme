@@ -5,12 +5,29 @@ use App\Http\Controllers\Api\ReportController;
 use App\Http\Controllers\Auth\AuthController;
 use App\Http\Controllers\Auth\PasswordResetController;
 use App\Http\Controllers\Auth\TwoFactorController;
+use App\Http\Controllers\Auth\TrustedDeviceController;
+use App\Http\Controllers\Api\OrganisationController;
 use App\Http\Controllers\Api\ProjectController;
 use App\Http\Controllers\Api\KPIController;
 use App\Http\Controllers\Api\FinanceController;
 use App\Http\Controllers\Api\ActivityController;
 use App\Http\Controllers\Api\FieldController;
+use App\Http\Controllers\Api\RiskController;
+use App\Http\Controllers\Api\UserController;
+use App\Http\Controllers\Api\NotificationController;
+use App\Http\Controllers\Api\CommentController;
+use App\Http\Controllers\Api\DashboardController;
+use App\Http\Controllers\Api\OnboardingController;
+use App\Http\Controllers\Api\NoteController;
+use App\Http\Controllers\Api\PersonalTaskController;
+use App\Http\Controllers\Api\MyWorkController;
+use App\Http\Controllers\Api\CheckInController;
+use App\Http\Controllers\Api\ReportInsightsController;
+use App\Http\Controllers\Api\GoalController;
+use App\Http\Controllers\Api\GoalGroupController;
+use App\Http\Controllers\Api\ProgrammeController;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Broadcast;
 use Illuminate\Support\Facades\Route;
 
 /**
@@ -27,12 +44,54 @@ Route::prefix('v1/auth')->group(function () {
 });
 
 /**
+ * Registered manually (not via bootstrap/app.php's `channels:` option, which
+ * forces the 'web'/session middleware) so a Bearer-token client — the SPA or
+ * the mobile app, both Sanctum-only, never session-authenticated — can pass
+ * its token when Echo asks this endpoint to authorize a private channel
+ * subscription. Channel authorization callbacks themselves live in
+ * routes/channels.php, required from AppServiceProvider::boot().
+ */
+Broadcast::routes(['middleware' => ['auth:sanctum', 'abilities:*']]);
+
+/**
  * ============================================
  * PROTECTED ROUTES (Authentication Required)
  * ============================================
  */
 
 Route::middleware(['auth:sanctum'])->prefix('v1')->group(function () {
+
+    // Reachable with a 2FA-pending temp_token (empty/'2fa-pending' ability only) — see
+    // the `abilities:*` group below, which everything else requires a full token for.
+    Route::prefix('auth')->group(function () {
+        Route::post('/2fa/verify', [TwoFactorController::class, 'verify2FACode']);
+        Route::post('/2fa/resend', [TwoFactorController::class, 'resendCode']);
+
+        // Reachable by the `password_change_only`-scoped token issued when
+        // must_change_password is set (see AuthController::login), as well as
+        // by a normal full-access token (a voluntary password change from
+        // settings). Named so EnsurePasswordIsChanged can exempt it.
+        Route::post('/change-password', [PasswordResetController::class, 'changePassword'])->name('auth.change-password');
+    });
+
+    // Reachable by the `onboarding_only`-scoped token issued to a super_admin
+    // whose organisation hasn't finished first-login setup (see
+    // AuthController::login). Named so EnsureOnboardingIsComplete can exempt them.
+    Route::prefix('onboarding')->group(function () {
+        Route::get('/status', [OnboardingController::class, 'status'])->name('onboarding.status');
+        Route::post('/complete', [OnboardingController::class, 'complete'])->name('onboarding.complete');
+    });
+});
+
+/**
+ * Every route below requires a FULL access token (ability '*') — a 2FA temp_token,
+ * a password_change_only token, or an onboarding_only token (all created with a
+ * restricted ability set) is rejected here, so none of them can be used to bypass
+ * 2FA, a forced password change, or first-login onboarding to reach the rest of
+ * the API. `password.changed` / `onboarding.completed` are a second,
+ * account-flag-based check (see the matching middleware classes) — belt and braces.
+ */
+Route::middleware(['auth:sanctum', 'abilities:*', 'password.changed', 'onboarding.completed'])->prefix('v1')->group(function () {
 
     // Auth routes
     Route::prefix('auth')->group(function () {
@@ -41,17 +100,93 @@ Route::middleware(['auth:sanctum'])->prefix('v1')->group(function () {
         Route::post('/refresh', [AuthController::class, 'refresh']);
         Route::get('/sessions', [AuthController::class, 'sessions']);
         Route::delete('/sessions/{id}', [AuthController::class, 'revokeSession']);
+        Route::get('/audit-logs', [AuthController::class, 'auditLogs']);
 
-        // 2FA routes
+        // 2FA setup/management routes (require an already fully-authenticated user)
         Route::post('/2fa/enable', [TwoFactorController::class, 'enableTwoFactor']);
         Route::post('/2fa/verify-setup', [TwoFactorController::class, 'verifyTwoFactorSetup']);
-        Route::post('/2fa/verify', [TwoFactorController::class, 'verify2FACode']);
         Route::post('/2fa/disable', [TwoFactorController::class, 'disableTwoFactor']);
         Route::get('/2fa/status', [TwoFactorController::class, 'check2FAStatus']);
 
-        // Password change
-        Route::post('/change-password', [PasswordResetController::class, 'changePassword']);
+        Route::get('/trusted-devices', [TrustedDeviceController::class, 'index']);
+        Route::delete('/trusted-devices/{device}', [TrustedDeviceController::class, 'destroy']);
     });
+
+    // ========== DASHBOARDS (role-differentiated, see DashboardController) ==========
+    Route::get('/dashboard', [DashboardController::class, 'index']);
+    Route::get('/admin/dashboard', [DashboardController::class, 'superAdmin']);
+    Route::get('/coordinator/dashboard', [DashboardController::class, 'coordinator']);
+    Route::get('/me-officer/dashboard', [DashboardController::class, 'seManager']);
+    Route::get('/dashboard/se-manager/gantt', [DashboardController::class, 'seManagerGantt']);
+    Route::get('/field-agent/dashboard', [DashboardController::class, 'fieldAgent']);
+    Route::get('/accountant/dashboard', [DashboardController::class, 'accountant']);
+    Route::get('/donor/dashboard', [DashboardController::class, 'donor']);
+
+    // ========== ORGANISATIONS (multi-tenant, super_admin) ==========
+    Route::prefix('organisations')->group(function () {
+        Route::get('/', [OrganisationController::class, 'index']);
+        Route::post('/', [OrganisationController::class, 'store']);
+        Route::get('/{organisation}', [OrganisationController::class, 'show']);
+        Route::put('/{organisation}', [OrganisationController::class, 'update']);
+        Route::delete('/{organisation}', [OrganisationController::class, 'destroy']);
+        Route::post('/{organisation}/logo', [OrganisationController::class, 'updateLogo']);
+        Route::get('/{organisation}/audit-logs', [OrganisationController::class, 'auditLogs']);
+        Route::get('/{organisation}/validation-rules', [OrganisationController::class, 'validationRule']);
+        Route::put('/{organisation}/validation-rules', [OrganisationController::class, 'updateValidationRule']);
+    });
+
+    // ========== USERS ==========
+    Route::prefix('users')->group(function () {
+        Route::get('/', [UserController::class, 'index']);
+        Route::post('/', [UserController::class, 'store']);
+        Route::put('/{user}', [UserController::class, 'update']);
+        Route::delete('/{user}', [UserController::class, 'destroy']);
+    });
+
+    // ========== PROGRAMMES (portfolios grouping multiple projects) ==========
+    Route::prefix('programmes')->group(function () {
+        Route::get('/', [ProgrammeController::class, 'index']);
+        Route::post('/', [ProgrammeController::class, 'store']);
+        Route::get('/{programme}', [ProgrammeController::class, 'show']);
+        Route::put('/{programme}', [ProgrammeController::class, 'update']);
+        Route::delete('/{programme}', [ProgrammeController::class, 'destroy']);
+        Route::put('/{programme}/members', [ProgrammeController::class, 'syncMembers']);
+        Route::get('/{programme}/kpis/aggregated', [ProgrammeController::class, 'aggregatedKpis']);
+    });
+
+    // ========== NOTIFICATIONS ==========
+    Route::prefix('notifications')->group(function () {
+        Route::get('/', [NotificationController::class, 'index']);
+        Route::get('/unread-count', [NotificationController::class, 'unreadCount']);
+        Route::post('/{notification}/read', [NotificationController::class, 'markRead']);
+        Route::post('/read-all', [NotificationController::class, 'markAllRead']);
+    });
+
+    // ========== NOTES (personal, see the centralized "+ Créer" button) ==========
+    Route::prefix('notes')->group(function () {
+        Route::get('/', [NoteController::class, 'index']);
+        Route::post('/', [NoteController::class, 'store']);
+        Route::delete('/{note}', [NoteController::class, 'destroy']);
+    });
+
+    // ========== PERSONAL TASKS (outside any project) ==========
+    Route::prefix('personal-tasks')->group(function () {
+        Route::get('/', [PersonalTaskController::class, 'index']);
+        Route::post('/', [PersonalTaskController::class, 'store']);
+        Route::put('/{personalTask}', [PersonalTaskController::class, 'update']);
+        Route::delete('/{personalTask}', [PersonalTaskController::class, 'destroy']);
+    });
+
+    // ========== MON TRAVAIL (hub personnel) ==========
+    Route::prefix('my-work')->group(function () {
+        Route::get('/tasks', [MyWorkController::class, 'tasks']);
+        Route::get('/created', [MyWorkController::class, 'created']);
+        Route::get('/calendar-preferences', [MyWorkController::class, 'calendarPreferences']);
+        Route::put('/calendar-preferences', [MyWorkController::class, 'updateCalendarPreferences']);
+    });
+
+    // Partie E: project-type catalogue for the creation screen and the "+" picker.
+    Route::get('/project-types', [ProjectController::class, 'types']);
 
     // ========== PROJECTS ==========
     Route::prefix('projects')->group(function () {
@@ -62,23 +197,43 @@ Route::middleware(['auth:sanctum'])->prefix('v1')->group(function () {
         Route::delete('/{project}', [ProjectController::class, 'destroy']);
         Route::get('/{project}/dashboard', [ProjectController::class, 'dashboard']);
         Route::get('/{project}/risk-score', [ProjectController::class, 'riskScore']);
+        Route::get('/{project}/performance-kpis', [ProjectController::class, 'performanceKpis']);
         Route::post('/{project}/duplicate', [ProjectController::class, 'duplicate']);
+        Route::post('/{project}/team', [ProjectController::class, 'addTeamMember']);
+        Route::delete('/{project}/team/{user}', [ProjectController::class, 'removeTeamMember']);
 
         // ========== ACTIVITIES (nested) ==========
         Route::prefix('{project}/activities')->group(function () {
             Route::get('/', [ActivityController::class, 'index']);
+            Route::get('/kpis', [ActivityController::class, 'activityKpis']);
             Route::post('/', [ActivityController::class, 'store']);
             Route::put('/{activity}', [ActivityController::class, 'update']);
+            Route::put('/{activity}/progress', [ActivityController::class, 'updateProgress']);
+            Route::put('/{activity}/toggle-completion', [ActivityController::class, 'toggleCompletion']);
+            Route::put('/{activity}/assignees', [ActivityController::class, 'syncAssignees']);
             Route::post('/{activity}/complete', [ActivityController::class, 'complete']);
             Route::post('/{activity}/block', [ActivityController::class, 'block']);
+            Route::post('/{activity}/unblock', [ActivityController::class, 'unblock']);
             Route::get('/{activity}/dependencies', [ActivityController::class, 'dependencies']);
+            Route::get('/{activity}/evidences', [ActivityController::class, 'evidences']);
+            Route::get('/{activity}/attachments', [ActivityController::class, 'attachments']);
+            Route::post('/{activity}/attachments', [ActivityController::class, 'storeAttachment']);
+            Route::delete('/{activity}/attachments/{attachment}', [ActivityController::class, 'destroyAttachment']);
             Route::delete('/{activity}', [ActivityController::class, 'destroy']);
+            Route::get('/{activity}/comments', [CommentController::class, 'forActivity']);
+            Route::post('/{activity}/comments', [CommentController::class, 'storeForActivity']);
         });
+
+        // ========== COMMENTS (project-level) ==========
+        Route::get('/{project}/comments', [CommentController::class, 'forProject']);
+        Route::post('/{project}/comments', [CommentController::class, 'storeForProject']);
 
         // ========== KPIs (nested) ==========
         Route::prefix('{project}/kpis')->group(function () {
             Route::get('/', [KPIController::class, 'index']);
             Route::post('/', [KPIController::class, 'store']);
+            Route::get('/suggestions', [KPIController::class, 'suggestions']);
+            Route::post('/generate-suggestions', [KPIController::class, 'generateSuggestions']);
             Route::put('/{kpi}', [KPIController::class, 'update']);
             Route::post('/{kpi}/measures', [KPIController::class, 'addMeasure']);
             Route::get('/{kpi}/history', [KPIController::class, 'history']);
@@ -91,9 +246,13 @@ Route::middleware(['auth:sanctum'])->prefix('v1')->group(function () {
             Route::get('/budgets', [FinanceController::class, 'budgets']);
             Route::post('/budgets', [FinanceController::class, 'storeBudget']);
             Route::get('/summary', [FinanceController::class, 'summary']);
+            Route::get('/monthly-series', [FinanceController::class, 'monthlySeries']);
+            Route::get('/expenses', [FinanceController::class, 'expenses']);
             Route::post('/budgets/{budget}/expenses', [FinanceController::class, 'submitExpense']);
             Route::put('/expenses/{expense}/validate', [FinanceController::class, 'validateExpense']);
             Route::put('/expenses/{expense}/reject', [FinanceController::class, 'rejectExpense']);
+            Route::get('/suggestions', [FinanceController::class, 'budgetSuggestions']);
+            Route::post('/generate-suggestions', [FinanceController::class, 'generateBudgetSuggestions']);
         });
 
         // ========== FIELD FORMS & SUBMISSIONS (nested) ==========
@@ -103,8 +262,12 @@ Route::middleware(['auth:sanctum'])->prefix('v1')->group(function () {
             Route::get('/forms/{form}', [FieldController::class, 'showForm']);
             Route::post('/forms/{form}/submit', [FieldController::class, 'submitData']);
             Route::get('/forms/{form}/submissions', [FieldController::class, 'getSubmissions']);
+            // Project-wide (all forms), manager-only — backs the flagged-submissions review screen.
+            Route::get('/submissions', [FieldController::class, 'listSubmissions']);
+            Route::get('/submissions/{submission}', [FieldController::class, 'showSubmission']);
             Route::post('/submissions/{submission}/validate', [FieldController::class, 'validateSubmission']);
             Route::post('/submissions/{submission}/reject', [FieldController::class, 'rejectSubmission']);
+            Route::post('/submissions/{submission}/clear-flag', [FieldController::class, 'clearFlag']);
             Route::get('/map-data', [FieldController::class, 'getLocationData']);
         });
 
@@ -121,6 +284,69 @@ Route::middleware(['auth:sanctum'])->prefix('v1')->group(function () {
             Route::get('/', [ReportController::class, 'index']);
             Route::post('/generate', [ReportController::class, 'generate']);
         });
+
+        // ========== CHECK-INS (nested under project) ==========
+        Route::prefix('{project}/check-ins')->group(function () {
+            Route::get('/', [CheckInController::class, 'index']);
+            Route::post('/', [CheckInController::class, 'store']);
+        });
+
+        // ========== GOALS / OKR (nested under project) ==========
+        Route::prefix('{project}/goal-groups')->group(function () {
+            Route::get('/', [GoalGroupController::class, 'index']);
+            Route::post('/', [GoalGroupController::class, 'store']);
+            Route::delete('/{goalGroup}', [GoalGroupController::class, 'destroy']);
+        });
+        Route::prefix('{project}/goals')->group(function () {
+            Route::get('/', [GoalController::class, 'index']);
+            Route::post('/', [GoalController::class, 'store']);
+            Route::put('/{goal}', [GoalController::class, 'update']);
+            Route::delete('/{goal}', [GoalController::class, 'destroy']);
+            Route::put('/{goal}/activities', [GoalController::class, 'syncActivities']);
+            Route::put('/{goal}/kpis', [GoalController::class, 'syncKpis']);
+        });
+
+        // ========== RISKS (nested under project) ==========
+        Route::prefix('{project}/risks')->group(function () {
+            Route::get('/', [RiskController::class, 'index']);
+            Route::post('/', [RiskController::class, 'store']);
+            Route::get('/summary', [RiskController::class, 'summary']);
+            Route::get('/suggestions', [RiskController::class, 'suggestions']);
+            Route::post('/generate-suggestions', [RiskController::class, 'generateSuggestions']);
+        });
+    });
+
+    // Risk update/delete operate on the risk itself (project scoping enforced in controller)
+    Route::prefix('risks')->group(function () {
+        Route::get('/{risk}', [RiskController::class, 'show']);
+        Route::put('/{risk}', [RiskController::class, 'update']);
+        Route::delete('/{risk}', [RiskController::class, 'destroy']);
+    });
+
+    // Comment delete operates on the comment itself (project scoping enforced in controller)
+    Route::delete('/comments/{comment}', [CommentController::class, 'destroy']);
+
+    // Activity report generation operates on the activity itself (project scoping enforced in controller)
+    Route::post('/activities/{activity}/generate-report', [ActivityController::class, 'generateReport']);
+    Route::put('/activity-reports/{activityReport}/notes', [ActivityController::class, 'updateReportNotes']);
+    Route::post('/activities/{activity}/remind/{user}', [ActivityController::class, 'remind']);
+
+    // Budget suggestion accept/reject operate on the suggestion itself (project scoping enforced in controller)
+    Route::prefix('budget-suggestions')->group(function () {
+        Route::post('/{suggestion}/accept', [FinanceController::class, 'acceptBudgetSuggestion']);
+        Route::post('/{suggestion}/reject', [FinanceController::class, 'rejectBudgetSuggestion']);
+    });
+
+    // Risk suggestion accept/reject operate on the suggestion itself (project scoping enforced in controller)
+    Route::prefix('risk-suggestions')->group(function () {
+        Route::post('/{suggestion}/accept', [RiskController::class, 'acceptSuggestion']);
+        Route::post('/{suggestion}/reject', [RiskController::class, 'rejectSuggestion']);
+    });
+
+    // KPI suggestion accept/reject operate on the suggestion itself (project scoping enforced in controller)
+    Route::prefix('kpi-suggestions')->group(function () {
+        Route::post('/{suggestion}/accept', [KPIController::class, 'acceptSuggestion']);
+        Route::post('/{suggestion}/reject', [KPIController::class, 'rejectSuggestion']);
     });
 
     // ========== BATCH SYNC (for offline support) ==========
@@ -128,7 +354,9 @@ Route::middleware(['auth:sanctum'])->prefix('v1')->group(function () {
 
     // ========== AI GLOBAL ENDPOINTS ==========
     Route::prefix('ai')->group(function () {
+        Route::get('/status', [AIController::class, 'status']);
         Route::post('/chat', [AIController::class, 'chat']);
+        Route::post('/analyze', [AIController::class, 'contextualAnalyze']);
         Route::delete('/recommendations/{recommendation}', [AIController::class, 'markRead']);
     });
 
@@ -136,6 +364,9 @@ Route::middleware(['auth:sanctum'])->prefix('v1')->group(function () {
     Route::prefix('reports')->group(function () {
         Route::get('/{report}/download', [ReportController::class, 'download']);
         Route::delete('/{report}', [ReportController::class, 'destroy']);
+        Route::get('/tasks', [ReportInsightsController::class, 'tasks']);
+        Route::get('/projects-overview', [ReportInsightsController::class, 'projectsOverview']);
+        Route::get('/workload', [ReportInsightsController::class, 'workload']);
     });
 });
 
@@ -146,3 +377,4 @@ Route::get('/health', function () {
         'timestamp' => now(),
     ]);
 });
+

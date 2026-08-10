@@ -18,6 +18,7 @@ class Expense extends Model
         'description',
         'proof_url',
         'status',
+        'requires_coordinator_notification',
         'validated_by',
         'validated_at',
         'submitted_by',
@@ -25,8 +26,22 @@ class Expense extends Model
 
     protected $casts = [
         'amount' => 'decimal:2',
+        'requires_coordinator_notification' => 'boolean',
         'validated_at' => 'datetime',
     ];
+
+    // A1: the accountant needs a visible "no proof" signal without the
+    // frontend having to know proof_url's raw shape — same accessor +
+    // $appends pattern already used for FieldSubmission::photo_urls.
+    // Deliberately informational only: validateExpense() never checks this,
+    // by design (see ExpensePolicy's docblock) — a missing proof warns, it
+    // never blocks.
+    protected $appends = ['has_proof'];
+
+    public function getHasProofAttribute(): bool
+    {
+        return $this->proof_url !== null;
+    }
 
     /**
      * Get the budget line this expense belongs to

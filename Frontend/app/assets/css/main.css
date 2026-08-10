@@ -16,15 +16,16 @@
   }
 
   body {
-    font-family: 'Inter', sans-serif;
-    background-color: #F8F9FF;
-    color: #121C2A;
+    font-family: 'Hanken Grotesk', sans-serif;
+    background-color: #f1f2f5;
+    color: #16215a;
     line-height: 1.5;
   }
 
   h1, h2, h3, h4, h5 {
     font-family: 'Hanken Grotesk', sans-serif;
-    color: #083C44;
+    font-weight: 400;
+    color: #16215a;
   }
 }
 
@@ -38,157 +39,195 @@
     display: inline-flex;
     align-items: center;
     gap: 8px;
-    padding: 9px 18px;
-    font-family: 'Inter', sans-serif;
+    padding: 10px 22px;
+    font-family: 'Hanken Grotesk', sans-serif;
     font-size: 14px;
     font-weight: 600;
-    color: #083C44;
-    background: linear-gradient(135deg, #22C7D6, #8EF2FC);
+    color: #ffffff;
+    background: #16215a;
     border: none;
-    border-radius: 0.5rem;
+    border-radius: 9999px;
     cursor: pointer;
     transition: all 0.2s ease;
-    box-shadow: 0 2px 10px rgba(34,199,214,0.3);
+    box-shadow: 0 8px 32px rgba(74,143,168,0.08);
     white-space: nowrap;
   }
   .btn-primary:hover {
-    box-shadow: 0 4px 18px rgba(34,199,214,0.55);
-    transform: translateY(-1px);
+    box-shadow: 0 16px 44px rgba(74,143,168,0.32);
+    transform: translateY(-4px) scale(1.045);
   }
   .btn-primary:active {
-    transform: translateY(0px) scale(0.97);
+    transform: translateY(-1px) scale(0.94);
+    transition: all 0.08s ease;
   }
 
   .btn-secondary {
     display: inline-flex;
     align-items: center;
     gap: 8px;
-    padding: 9px 18px;
-    font-family: 'Inter', sans-serif;
+    padding: 10px 22px;
+    font-family: 'Hanken Grotesk', sans-serif;
     font-size: 14px;
     font-weight: 600;
-    color: #083C44;
-    background: #FFFFFF;
-    border: 1px solid #D9E1E7;
-    border-radius: 0.5rem;
+    color: #4a8fa8;
+    background: transparent;
+    border: 1px solid #4a8fa8;
+    border-radius: 9999px;
     cursor: pointer;
     transition: all 0.2s ease;
   }
   .btn-secondary:hover {
-    border-color: #22C7D6;
-    color: #22C7D6;
-    box-shadow: 0 0 10px rgba(34,199,214,0.2);
+    background: rgba(74,143,168,0.12);
+    transform: translateY(-4px) scale(1.045);
+    box-shadow: 0 12px 30px rgba(74,143,168,0.2);
+  }
+  .btn-secondary:active {
+    transform: translateY(-1px) scale(0.94);
+    transition: all 0.08s ease;
   }
 
   .btn-dark {
     display: inline-flex;
     align-items: center;
     gap: 8px;
-    padding: 9px 18px;
-    font-family: 'Inter', sans-serif;
+    padding: 10px 22px;
+    font-family: 'Hanken Grotesk', sans-serif;
     font-size: 14px;
     font-weight: 600;
     color: #ffffff;
-    background: #083C44;
+    background: #16215a;
     border: none;
-    border-radius: 0.5rem;
+    border-radius: 9999px;
     cursor: pointer;
     transition: all 0.2s ease;
   }
   .btn-dark:hover {
-    background: #0a4d57;
-    box-shadow: 0 4px 16px rgba(8,60,68,0.25);
+    background: #16215a;
+    box-shadow: 0 16px 36px rgba(0,0,0,0.4);
+    transform: translateY(-4px) scale(1.045);
+  }
+  .btn-dark:active {
+    transform: translateY(-1px) scale(0.94);
+    transition: all 0.08s ease;
   }
 
-  /* ── Cards ───────────────────────────────────────────── */
+  /* ── Cards — flat opaque white, matching the reference design
+     (claude.ai/design/p/6f352b94-e43b-4f76-9aa3-88868e632e3c): crisp
+     #fff surfaces with a hairline border, no blur/translucency. ────── */
   .card {
-    background: #FFFFFF;
-    border: 1px solid #D9E1E7;
-    border-radius: 0.5rem;
+    background: #ffffff;
+    border: 1px solid #e5e5ea;
+    border-radius: 14px;
     padding: 24px;
-    transition: all 0.2s ease;
+    transition: transform 0.35s cubic-bezier(0.34,1.56,0.64,1), box-shadow 0.35s ease;
+    animation: cardIn 0.75s cubic-bezier(0.34,1.56,0.64,1) both;
   }
   .card:hover {
-    box-shadow: 0 4px 20px rgba(8,60,68,0.07);
-    border-color: rgba(34,199,214,0.4);
+    box-shadow: 0 16px 40px rgba(22,33,90,0.12);
+    transform: translateY(-4px);
   }
 
   .card-sm {
-    background: #FFFFFF;
-    border: 1px solid #D9E1E7;
-    border-radius: 0.5rem;
+    background: #ffffff;
+    border: 1px solid #e5e5ea;
+    border-radius: 10px;
     padding: 16px;
+    transition: transform 0.3s cubic-bezier(0.34,1.56,0.64,1), box-shadow 0.3s ease;
+    animation: cardIn 0.75s cubic-bezier(0.34,1.56,0.64,1) both;
+  }
+  .card-sm:hover {
+    box-shadow: 0 10px 26px rgba(22,33,90,0.1);
+    transform: translateY(-2px);
   }
 
-  /* ── Badges ─────────────────────────────────────────── */
+  /* Staggers the entrance of repeated cards inside a grid/list — add
+     `stagger` to the parent (e.g. class="grid stagger") to cascade
+     children in one after another instead of popping in together. */
+  .stagger > *:nth-child(1) { animation-delay: 0.03s; }
+  .stagger > *:nth-child(2) { animation-delay: 0.13s; }
+  .stagger > *:nth-child(3) { animation-delay: 0.23s; }
+  .stagger > *:nth-child(4) { animation-delay: 0.33s; }
+  .stagger > *:nth-child(5) { animation-delay: 0.43s; }
+  .stagger > *:nth-child(6) { animation-delay: 0.53s; }
+  .stagger > *:nth-child(7) { animation-delay: 0.63s; }
+  .stagger > *:nth-child(8) { animation-delay: 0.73s; }
+  .stagger > *:nth-child(n+9) { animation-delay: 0.8s; }
+
+  /* ── Badges / chips ────────────────────────────────────── */
   .badge {
     display: inline-flex;
     align-items: center;
-    padding: 2px 10px;
-    border-radius: 0.25rem;
-    font-family: 'JetBrains Mono', monospace;
-    font-size: 11px;
-    font-weight: 500;
-    letter-spacing: 0.04em;
+    padding: 4px 14px;
+    border-radius: 9999px;
+    font-family: 'Hanken Grotesk', sans-serif;
+    font-size: 12px;
+    font-weight: 600;
+    letter-spacing: 0.05em;
     white-space: nowrap;
   }
   .badge-brand {
-    background: rgba(34,199,214,0.12);
-    color: #083C44;
+    background: rgba(74,143,168,0.12);
+    color: #0e6b78;
   }
   .badge-success {
-    background: rgba(22,163,74,0.1);
-    color: #166534;
+    background: rgba(46,125,50,0.12);
+    color: #2e7d32;
   }
   .badge-warning {
-    background: rgba(217,119,6,0.1);
-    color: #92400e;
+    background: rgba(201,150,58,0.14);
+    color: #8a6415;
   }
   .badge-error {
-    background: rgba(220,38,38,0.1);
-    color: #991b1b;
+    background: rgba(186,26,26,0.1);
+    color: #93000a;
   }
   .badge-neutral {
-    background: rgba(110,121,122,0.1);
-    color: #3E494A;
+    background: rgba(134,115,109,0.1);
+    color: #8a9099;
   }
   .badge-planned {
-    background: rgba(8,60,68,0.08);
-    color: #3E494A;
+    background: rgba(0,0,0,0.06);
+    color: #8a9099;
   }
 
   /* ── Progress bar ───────────────────────────────────── */
   .progress-track {
     width: 100%;
-    background: #EEF3F4;
+    background: #e7e8ea;
     border-radius: 9999px;
     overflow: hidden;
   }
   .progress-fill {
-    background: linear-gradient(90deg, #22C7D6, #8EF2FC);
+    background: linear-gradient(90deg, #16215a, #4a8fa8, #16215a);
+    background-size: 200% 100%;
     border-radius: 9999px;
-    transition: width 0.6s cubic-bezier(0.4,0,0.2,1);
+    transition: width 1.1s cubic-bezier(0.34,1.56,0.64,1);
+    animation: progressShimmer 2.4s linear infinite;
+  }
+  @keyframes progressShimmer {
+    0% { background-position: 0% 0; }
+    100% { background-position: -200% 0; }
   }
 
   /* ── Form inputs ─────────────────────────────────────── */
   .input-field {
     width: 100%;
-    background: #FFFFFF;
-    border: 1px solid #D9E1E7;
-    border-radius: 0.5rem;
-    padding: 10px 16px;
-    font-family: 'Inter', sans-serif;
+    background: #ffffff;
+    border: 1px solid #e7e8ea;
+    border-radius: 1.5rem;
+    padding: 10px 18px;
+    font-family: 'Hanken Grotesk', sans-serif;
     font-size: 14px;
-    color: #121C2A;
+    color: #16215a;
     outline: none;
     transition: all 0.2s ease;
   }
   .input-field:focus {
-    border-color: #22C7D6;
-    box-shadow: 0 0 0 3px rgba(34,199,214,0.15);
+    border-color: #4a8fa8;
+    box-shadow: 0 0 0 3px rgba(74,143,168,0.2);
   }
   .input-field::placeholder {
-    color: #6E797A;
+    color: #8a9099;
   }
 
   /* ── Toggle switch ───────────────────────────────────── */
@@ -203,14 +242,14 @@
     transition: background 0.3s ease;
     flex-shrink: 0;
   }
-  .toggle-on  { background: #22C7D6; }
-  .toggle-off { background: #D9E1E7; }
+  .toggle-on  { background: #4a8fa8; }
+  .toggle-off { background: #e7e8ea; }
   .toggle-thumb {
     width: 20px;
     height: 20px;
-    background: #FFFFFF;
+    background: #ffffff;
     border-radius: 9999px;
-    box-shadow: 0 1px 4px rgba(8,60,68,0.2);
+    box-shadow: 0 1px 4px rgba(0,0,0,0.2);
     transition: transform 0.3s ease;
   }
 
@@ -223,63 +262,63 @@
   }
   .page-title {
     font-family: 'Hanken Grotesk', sans-serif;
-    font-size: 24px;
+    font-size: 28px;
     font-weight: 700;
-    color: #083C44;
+    color: #16215a;
   }
   .page-subtitle {
-    font-family: 'Inter', sans-serif;
-    font-size: 13px;
-    color: #6E797A;
-    margin-top: 2px;
+    font-family: 'Hanken Grotesk', sans-serif;
+    font-size: 14px;
+    color: #6b7290;
+    margin-top: 6px;
   }
 
   /* ── Table ───────────────────────────────────────────── */
   .table-container {
-    background: #FFFFFF;
-    border: 1px solid #D9E1E7;
-    border-radius: 0.5rem;
+    background: #ffffff;
+    border: 1px solid #e5e5ea;
+    border-radius: 14px;
     overflow: hidden;
   }
   .table-header {
-    background: #F8F9FF;
-    border-bottom: 1px solid #D9E1E7;
+    background: #ffffff;
+    border-bottom: 1px solid #e7e8ea;
     padding: 10px 20px;
-    font-family: 'JetBrains Mono', monospace;
-    font-size: 11px;
-    font-weight: 500;
-    color: #6E797A;
+    font-family: 'Hanken Grotesk', sans-serif;
+    font-size: 12px;
+    font-weight: 600;
+    color: #8a9099;
     text-transform: uppercase;
     letter-spacing: 0.05em;
   }
   .table-row {
-    border-bottom: 1px solid #F0F4F5;
+    border-bottom: 1px solid #e7e8ea;
     transition: background 0.15s ease;
   }
   .table-row:hover {
-    background: rgba(142,242,252,0.05);
+    background: rgba(74,143,168,0.05);
   }
 
   /* ── Section header bar ──────────────────────────────── */
   .section-header {
-    background: #083C44;
-    color: #FFFFFF;
+    background: #16215a;
+    color: #ffffff;
     font-family: 'Hanken Grotesk', sans-serif;
-    font-weight: 600;
+    font-weight: 500;
     padding: 12px 20px;
-    border-radius: 0.5rem 0.5rem 0 0;
+    border-radius: 1.5rem 1.5rem 0 0;
   }
 
   /* ── KPI Icon wrapper ────────────────────────────────── */
   .kpi-icon {
     width: 40px;
     height: 40px;
-    border-radius: 0.5rem;
-    background: rgba(34,199,214,0.1);
+    border-radius: 1rem;
+    background: rgba(74,143,168,0.1);
     display: flex;
     align-items: center;
     justify-content: center;
-    color: #22C7D6;
+    color: #16215a;
     flex-shrink: 0;
   }
 
@@ -288,11 +327,11 @@
     width: 32px;
     height: 32px;
     border-radius: 9999px;
-    background: rgba(34,199,214,0.15);
+    background: rgba(74,143,168,0.15);
     display: flex;
     align-items: center;
     justify-content: center;
-    color: #22C7D6;
+    color: #16215a;
     flex-shrink: 0;
   }
 
@@ -301,9 +340,9 @@
     width: 28px;
     height: 28px;
     border-radius: 9999px;
-    background: linear-gradient(135deg, #22C7D6, #8EF2FC);
-    color: #083C44;
-    font-family: 'JetBrains Mono', monospace;
+    background: linear-gradient(135deg, #16215a, #4a8fa8);
+    color: #ffffff;
+    font-family: 'Hanken Grotesk', sans-serif;
     font-size: 10px;
     font-weight: 600;
     display: flex;
@@ -317,14 +356,58 @@
    UTILITIES
 ───────────────────────────────────────────────────────── */
 @layer utilities {
-  .text-brand-dark  { color: #083C44; }
-  .text-brand-mid   { color: #22C7D6; }
-  .text-brand-light { color: #8EF2FC; }
-  .bg-brand-dark    { background-color: #083C44; }
-  .bg-brand-mid     { background-color: #22C7D6; }
-  .bg-brand-tinted  { background-color: rgba(142,242,252,0.08); }
-  .border-brand     { border-color: #22C7D6; }
+  .text-brand-dark  { color: #16215a; }
+  .text-brand-mid   { color: #16215a; }
+  .text-brand-light { color: #4a8fa8; }
+  .bg-brand-dark    { background-color: #16215a; }
+  .bg-brand-mid     { background-color: #16215a; }
+  .bg-brand-tinted  { background-color: rgba(74,143,168,0.06); }
+  .border-brand     { border-color: #16215a; }
   .font-display     { font-family: 'Hanken Grotesk', sans-serif; }
-  .font-mono-label  { font-family: 'JetBrains Mono', monospace; }
-  .glow-mid         { box-shadow: 0 0 14px rgba(34,199,214,0.45); }
+  .font-mono-label  { font-family: 'Hanken Grotesk', sans-serif; letter-spacing: 0.05em; }
+  .glow-mid         { box-shadow: 0 8px 32px rgba(74,143,168,0.14); }
+  .glass            {
+    background: rgba(255,255,255,0.6);
+    backdrop-filter: blur(12px);
+    -webkit-backdrop-filter: blur(12px);
+  }
+}
+
+/* ─────────────────────────────────────────────────────────
+   MOTION — page transitions + shared entrance animation.
+   Respects prefers-reduced-motion for users who opt out.
+───────────────────────────────────────────────────────── */
+@keyframes cardIn {
+  from { opacity: 0; transform: translateY(48px) scale(0.94); }
+  to   { opacity: 1; transform: translateY(0) scale(1); }
+}
+
+@keyframes fadeSlideUp {
+  from { opacity: 0; transform: translateY(40px); }
+  to   { opacity: 1; transform: translateY(0); }
+}
+
+/* Nuxt's global app.pageTransition (nuxt.config.ts) renders a
+   <Transition name="page">, which Vue maps to these class names. */
+.page-enter-active,
+.page-leave-active {
+  transition: opacity 0.45s ease, transform 0.45s cubic-bezier(0.34,1.56,0.64,1);
+}
+.page-enter-from {
+  opacity: 0;
+  transform: translateY(48px) scale(0.97);
+}
+.page-leave-to {
+  opacity: 0;
+  transform: translateY(-32px) scale(0.97);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .card,
+  .card-sm,
+  .page-enter-active,
+  .page-leave-active {
+    animation: none !important;
+    transition: none !important;
+  }
 }

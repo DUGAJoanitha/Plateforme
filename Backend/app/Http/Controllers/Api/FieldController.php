@@ -2,27 +2,65 @@
 
 namespace App\Http\Controllers\Api;
 
+use App\Concerns\AuthorizesOrganisation;
+use App\Jobs\ValidateFieldSubmissionEvidenceJob;
+use App\Models\Activity;
 use App\Models\FieldForm;
 use App\Models\FieldSubmission;
 use App\Models\Project;
+use App\Services\NotificationService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Validation\Rule;
 use Illuminate\Validation\ValidationException;
 
 class FieldController extends \App\Http\Controllers\Controller
 {
+    use AuthorizesOrganisation;
+
+    public function __construct(private readonly NotificationService $notifications)
+    {
+    }
+
     /**
-     * Get all field forms for a project
+     * Get all field forms for a project. A field_agent only ever sees forms
+     * tied to one of their own assigned activities (a form created for
+     * someone else's activity never appears in their list) — managers see
+     * every form, for the "gestion des formulaires terrain" screen.
+     * ?activity_id= narrows further to one specific activity (used by the
+     * "remplir un formulaire" flow, once the agent has picked which of
+     * their activities this collection is for).
      */
-    public function listForms(Project $project): JsonResponse
+    public function listForms(Request $request, Project $project): JsonResponse
     {
         $this->authorizeProject($project);
+        $this->authorize('viewAny', [FieldForm::class, $project]);
 
-        $forms = $project->fieldForms()
-            ->with(['submissions' => function ($query) {
+        $query = $project->fieldForms()
+            ->with(['activity:id,name', 'submissions' => function ($query) {
                 $query->latest()->limit(5);
-            }])
-            ->get();
+            }]);
+
+        if ($request->user()->role === 'field_agent') {
+            $query->whereHas('activity', fn ($q) => $q->where(function ($q2) use ($request) {
+                $q2->where('responsible_id', $request->user()->id)
+                    ->orWhereHas('assignees', fn ($q3) => $q3->where('users.id', $request->user()->id));
+            }));
+        }
+
+        if ($request->filled('activity_id')) {
+            $query->where('activity_id', $request->integer('activity_id'));
+        }
+
+        $forms = $query->get();
+
+        // Lets the agent-side UI grey out / label a form it can no longer
+        // submit, instead of only finding out after filling the whole thing
+        // in (see agentAlreadySubmitted()) — field_agent only, a manager has
+        // no "have I submitted this" concept.
+        if ($request->user()->role === 'field_agent') {
+            $forms->each(fn (FieldForm $form) => $form->already_submitted_by_me = $this->agentAlreadySubmitted($form, $request->user()->id));
+        }
 
         return response()->json([
             'data' => $forms,
@@ -30,23 +68,34 @@ class FieldController extends \App\Http\Controllers\Controller
     }
 
     /**
-     * Create a new field form (JSON Schema)
+     * Create a new field form (JSON Schema) — always scoped to one activity,
+     * chosen from activities already assigned to a field agent. That link is
+     * what keeps the form out of every other agent's list (see listForms()).
      */
     public function storeForm(Request $request, Project $project): JsonResponse
     {
         $this->authorizeProject($project);
+        $this->authorize('create', [FieldForm::class, $project]);
 
         $validated = $request->validate([
             'name' => 'required|string|max:255',
             'description' => 'nullable|string',
+            'activity_id' => ['required', Rule::exists('activities', 'id')->where('project_id', $project->id)],
             'schema_json' => 'required|json',
+            // Optional link: when set, every validated submission of this form
+            // auto-generates a measure on the linked KPI (see validateSubmission()).
+            'kpi_id' => 'nullable|exists:kpis,id',
+            'kpi_value_field' => 'nullable|required_with:kpi_id|string|max:255',
+            'requires_photo' => 'boolean',
+            'requires_gps' => 'boolean',
+            'requires_signature' => 'boolean',
         ]);
 
-        $form = $project->fieldForms()->create($validated);
+        $form = $project->fieldForms()->create($validated)->refresh();
 
         return response()->json([
             'message' => 'Field form created successfully',
-            'data' => $form,
+            'data' => $form->load('activity:id,name'),
         ], 201);
     }
 
@@ -57,41 +106,86 @@ class FieldController extends \App\Http\Controllers\Controller
     {
         $this->authorizeProject($project);
         if ($form->project_id !== $project->id) abort(404);
+        $this->authorize('view', $form);
 
         return response()->json([
-            'data' => $form,
+            'data' => $form->load('activity:id,name'),
         ]);
     }
 
     /**
      * Submit field data (can be offline)
      */
-    public function submitData(Request $request, FieldForm $form): JsonResponse
+    public function submitData(Request $request, Project $project, FieldForm $form): JsonResponse
     {
-        $user = $request->user();
+        $this->authorizeProject($project);
+        if ($form->project_id !== $project->id) abort(404);
+        $this->authorize('submitData', $form);
 
-        // Authorize: user must be field agent or higher
-        if (!in_array($user->role, ['field_agent', 'coordinator', 'se_manager', 'super_admin'])) {
-            abort(403, 'Only field agents can submit data');
-        }
+        $user = $request->user();
 
         $validated = $request->validate([
             'data_json' => 'required|json',
             'gps_lat' => 'nullable|numeric|between:-90,90',
             'gps_lng' => 'nullable|numeric|between:-180,180',
+            'captured_at' => 'nullable|date',
             'photos' => 'nullable|array',
             'photos.*' => 'nullable|file|mimes:jpg,jpeg,png|max:5120',
+            'signature' => 'nullable|file|mimes:jpg,jpeg,png|max:2048',
             'activity_id' => 'nullable|exists:activities,id',
         ]);
 
+        if (!empty($validated['activity_id'])) {
+            $activity = Activity::find($validated['activity_id']);
+            // Mirrors MyWorkController::tasks() — an activity can be "assigned"
+            // to an agent either as the sole responsible_id or via the
+            // activity_user pivot (multi-assignee). Checking responsible_id
+            // alone would 403 an agent the app itself shows this activity to.
+            $isAssigned = $activity && (
+                $activity->responsible_id === $user->id
+                || $activity->assignees()->where('users.id', $user->id)->exists()
+            );
+            if (!$isAssigned) {
+                abort(403, 'This activity is not assigned to you');
+            }
+        }
+
+        if ($form->requires_photo && !$request->hasFile('photos')) {
+            abort(422, 'This form requires at least one photo.');
+        }
+        if ($form->requires_gps && (!isset($validated['gps_lat']) || !isset($validated['gps_lng']))) {
+            abort(422, 'This form requires a GPS position.');
+        }
+        if ($form->requires_signature && !$request->hasFile('signature')) {
+            abort(422, 'This form requires a signature.');
+        }
+        if ($this->agentAlreadySubmitted($form, $user->id)) {
+            abort(422, 'Vous avez déjà soumis ce formulaire.');
+        }
+
         $photosJson = null;
+        $photoHashes = null;
         if ($request->hasFile('photos')) {
             $photoPaths = [];
+            $hashes = [];
             foreach ($request->file('photos') as $photo) {
+                $hashes[] = hash_file('sha256', $photo->getRealPath());
                 $path = $photo->store('field-submissions', 'public');
                 $photoPaths[] = $path;
             }
             $photosJson = json_encode($photoPaths);
+            $photoHashes = $hashes;
+        }
+
+        $signatureUrl = null;
+        $signatureHash = null;
+        if ($request->hasFile('signature')) {
+            $signatureFile = $request->file('signature');
+            // Hashed BEFORE store() — proves, from this moment on, exactly
+            // which bytes the agent signed (see
+            // FieldSubmission::verifySignatureIntegrity()).
+            $signatureHash = hash_file('sha256', $signatureFile->getRealPath());
+            $signatureUrl = $signatureFile->store('field-signatures', 'public');
         }
 
         $submission = $form->submissions()->create([
@@ -100,9 +194,20 @@ class FieldController extends \App\Http\Controllers\Controller
             'data_json' => $validated['data_json'],
             'gps_lat' => $validated['gps_lat'] ?? null,
             'gps_lng' => $validated['gps_lng'] ?? null,
+            'captured_at' => $validated['captured_at'] ?? now(),
             'photos_json' => $photosJson,
+            'photo_hashes' => $photoHashes,
+            'signature_url' => $signatureUrl,
+            'signature_hash' => $signatureHash,
             'status' => 'pending',
-        ]);
+        ])->refresh();
+
+        // Closing the linked activity out happens once the anti-fraud check
+        // has actually run, not here — see ValidateFieldSubmissionEvidenceJob.
+        // At this point the submission could still turn out flagged_fraud,
+        // and a flagged submission must stay "en attente de vérification",
+        // which wouldn't make sense on an activity already marked completed.
+        ValidateFieldSubmissionEvidenceJob::dispatch($submission->id);
 
         return response()->json([
             'message' => 'Data submitted successfully',
@@ -112,12 +217,36 @@ class FieldController extends \App\Http\Controllers\Controller
     }
 
     /**
+     * A form always belongs to one specific activity once created through
+     * the normal flow (storeForm() requires activity_id) — that makes each
+     * one a single, one-time data-collection event, so an agent shouldn't
+     * be able to fill and submit it again once they already have. A pending
+     * REJECTED submission doesn't count: the agent needs to redo the work
+     * and resubmit. Forms without an activity_id are an older/legacy shape
+     * (created directly in tests, not reachable through storeForm()) where
+     * repeat submissions are a deliberate, still-valid pattern (e.g.
+     * recurring KPI counts) — never gated here.
+     */
+    private function agentAlreadySubmitted(FieldForm $form, int $agentId): bool
+    {
+        if ($form->activity_id === null) {
+            return false;
+        }
+
+        return $form->submissions()
+            ->where('agent_id', $agentId)
+            ->whereIn('status', ['pending', 'synced', 'validated', 'flagged_fraud'])
+            ->exists();
+    }
+
+    /**
      * Get submissions for a form
      */
     public function getSubmissions(Request $request, Project $project, FieldForm $form): JsonResponse
     {
         $this->authorizeProject($project);
         if ($form->project_id !== $project->id) abort(404);
+        $this->authorize('viewAny', [FieldSubmission::class, $project]);
 
         $query = $form->submissions();
 
@@ -126,8 +255,11 @@ class FieldController extends \App\Http\Controllers\Controller
             $query->where('status', $request->status);
         }
 
-        // Filter by agent
-        if ($request->has('agent_id')) {
+        // field_agent only ever sees their own submissions — server-enforced,
+        // not an optional client filter (a field_agent-supplied agent_id is ignored).
+        if ($request->user()->role === 'field_agent') {
+            $query->where('agent_id', $request->user()->id);
+        } elseif ($request->has('agent_id')) {
             $query->where('agent_id', $request->agent_id);
         }
 
@@ -138,6 +270,53 @@ class FieldController extends \App\Http\Controllers\Controller
 
         return response()->json([
             'data' => $submissions,
+        ]);
+    }
+
+    /**
+     * Project-wide submissions listing, across every form — distinct from
+     * getSubmissions() (form-scoped, field_agent-visible). Backs the
+     * flagged-submissions review screen (Frontend/app/pages/field/
+     * review.vue): coordinator/se_manager/super_admin only, never
+     * field_agent, regardless of the ?status filter used.
+     */
+    public function listSubmissions(Request $request, Project $project): JsonResponse
+    {
+        $this->authorizeProject($project);
+        $this->authorize('viewFlagged', [FieldSubmission::class, $project]);
+
+        $formIds = FieldForm::where('project_id', $project->id)->pluck('id');
+
+        $query = FieldSubmission::whereIn('form_id', $formIds)
+            ->with(['agent', 'activity', 'form', 'fraudCheckResults']);
+
+        if ($request->has('status')) {
+            $query->where('status', $request->status);
+        }
+
+        $submissions = $query->orderBy('created_at', 'desc')->paginate(20);
+
+        return response()->json([
+            'data' => $submissions,
+        ]);
+    }
+
+    /**
+     * Full detail of a single submission — answers, photo URLs, GPS,
+     * signature — so a reviewer can actually inspect the evidence before
+     * validating/rejecting instead of acting blind from the list row. Same
+     * access as listSubmissions() (coordinator/se_manager/super_admin);
+     * field_agent has no reason to reach this (their own submission list
+     * already carries everything the agent-side UI needs).
+     */
+    public function showSubmission(Project $project, FieldSubmission $submission): JsonResponse
+    {
+        $this->authorizeProject($project);
+        if ($submission->form->project_id !== $project->id) abort(404);
+        $this->authorize('view', $submission);
+
+        return response()->json([
+            'data' => $submission->load(['form', 'agent', 'activity', 'fraudCheckResults']),
         ]);
     }
 
@@ -154,12 +333,83 @@ class FieldController extends \App\Http\Controllers\Controller
             abort(403, 'You cannot validate submissions');
         }
 
+        if ($submission->status === 'flagged_fraud') {
+            abort(422, 'Suspicion de fraude détectée — vérification requise.');
+        }
+
         $submission->validate();
+        $this->recordKpiMeasureFromSubmission($submission, $project);
 
         return response()->json([
             'message' => 'Submission validated successfully',
             'data' => $submission,
         ]);
+    }
+
+    /**
+     * When the submission's form is linked to a KPI (FieldForm::kpi_id), pull
+     * the numeric value out of data_json at the configured key
+     * (FieldForm::kpi_value_field) and record it as a measure — no manual
+     * step required. Silently does nothing if the form isn't linked, or if
+     * the configured key is missing/non-numeric (malformed data shouldn't
+     * corrupt the KPI's history).
+     */
+    private function recordKpiMeasureFromSubmission(FieldSubmission $submission, Project $project): void
+    {
+        $form = $submission->form;
+        if (!$form->kpi_id || !$form->kpi_value_field) {
+            return;
+        }
+
+        // data_json is occasionally stored double-JSON-encoded (a pre-existing
+        // quirk of how submitData()/syncBatch() persist it as a raw string) —
+        // decode defensively so extraction works regardless.
+        $data = $submission->data_json;
+        if (is_string($data)) {
+            $data = json_decode($data, true) ?? [];
+        }
+
+        $value = data_get($data, $form->kpi_value_field);
+        if (!is_numeric($value)) {
+            return;
+        }
+
+        $kpi = $form->kpi;
+
+        // A financial/activity KPI's value comes exclusively from Finance/
+        // activity data (see KPI::syncFromBudget()/syncFromActivities()) — a
+        // field submission should never feed one, even if a form were
+        // mistakenly linked to one.
+        if (in_array($kpi->type, ['financial', 'activity'], true)) {
+            return;
+        }
+
+        $wasOnTrack = $kpi->isOnTrack();
+
+        $kpi->measures()->create([
+            'value' => (float) $value,
+            'source' => 'field_collection',
+            'collected_at' => now(),
+            'collected_by' => $submission->agent_id,
+            'notes' => "Généré automatiquement depuis la soumission terrain #{$submission->id}.",
+        ]);
+
+        // Cumulative: this submission is an increment (e.g. "42 more people
+        // trained"), current_value is the sum of every measure ever recorded
+        // (see KPI::recalculateCurrentValueFromMeasures()).
+        $kpi->recalculateCurrentValueFromMeasures();
+
+        if (!$wasOnTrack && $kpi->isOnTrack()) {
+            $this->notifications->notifyOrgRoles(
+                $project,
+                ['coordinator', 'se_manager'],
+                'kpi_milestone',
+                'Objectif KPI atteint',
+                "Le KPI \"{$kpi->name}\" du projet \"{$project->name}\" a atteint son objectif ({$kpi->current_value}/{$kpi->target_value} {$kpi->unit}) via une collecte terrain.",
+                "/kpis?project={$project->id}&kpi={$kpi->id}",
+                ['kpi_id' => $kpi->id, 'project_id' => $project->id]
+            );
+        }
     }
 
     /**
@@ -169,6 +419,7 @@ class FieldController extends \App\Http\Controllers\Controller
     {
         $this->authorizeProject($project);
         if ($submission->form->project_id !== $project->id) abort(404);
+        $this->authorize('reject', $submission);
 
         $validated = $request->validate([
             'reason' => 'required|string',
@@ -186,6 +437,46 @@ class FieldController extends \App\Http\Controllers\Controller
     }
 
     /**
+     * Clear a 'flagged_fraud' submission after human review, sending it back
+     * into the normal validation circuit ('pending'). Deliberately narrower
+     * than validateSubmission's ability set — a fraud flag can only be lifted
+     * by coordinator/se_manager, never a bare 'validate_data' holder acting
+     * automatically, and requires a written justification for the audit trail.
+     */
+    public function clearFlag(Request $request, Project $project, FieldSubmission $submission): JsonResponse
+    {
+        $this->authorizeProject($project);
+        if ($submission->form->project_id !== $project->id) abort(404);
+
+        if (!in_array($request->user()->role, ['coordinator', 'se_manager'], true)) {
+            abort(403, 'Only a coordinator or S&E manager can clear a fraud flag');
+        }
+
+        if ($submission->status !== 'flagged_fraud') {
+            abort(422, 'This submission is not currently flagged.');
+        }
+
+        $validated = $request->validate([
+            'justification' => 'required|string|min:10',
+        ]);
+
+        $submission->update([
+            'status' => 'pending',
+            'validation_notes' => "Signalement levé par {$request->user()->name} : {$validated['justification']}",
+        ]);
+
+        // The flag turning out to be a false positive is the same outcome
+        // as the anti-fraud job passing it cleanly the first time — see
+        // FieldSubmission::completeLinkedActivity().
+        $submission->completeLinkedActivity();
+
+        return response()->json([
+            'message' => 'Fraud flag cleared',
+            'data' => $submission,
+        ]);
+    }
+
+    /**
      * Sync batch submissions (offline support)
      * Receives array of submissions to sync
      */
@@ -193,29 +484,90 @@ class FieldController extends \App\Http\Controllers\Controller
     {
         $user = $request->user();
 
+        // Sync-batch is the offline-first mirror of submitData() — it must be
+        // exactly as locked down, not a backdoor around the same rule.
+        if ($user->role !== 'field_agent') {
+            abort(403, 'Only field agents can sync field submissions');
+        }
+
         $validated = $request->validate([
             'submissions' => 'required|array',
             'submissions.*.form_id' => 'required|exists:field_forms,id',
             'submissions.*.data_json' => 'required|json',
             'submissions.*.gps_lat' => 'nullable|numeric',
             'submissions.*.gps_lng' => 'nullable|numeric',
+            'submissions.*.captured_at' => 'nullable|date',
+            'submissions.*.activity_id' => 'nullable|exists:activities,id',
         ]);
 
         $syncedCount = 0;
         $errors = [];
 
         foreach ($validated['submissions'] as $submissionData) {
+            $form = FieldForm::with('project')->find($submissionData['form_id']);
+
+            // Cross-organisation attempt: abort the whole batch rather than
+            // silently skipping — this is a security violation, not a data error.
+            if (!$form->project || ($form->project->org_id !== $user->org_id && $user->role !== 'super_admin')) {
+                abort(403, 'Cross-organisation sync attempt blocked');
+            }
+
+            // This endpoint carries no multipart files — a form requiring a
+            // photo or signature can never be legitimately completed through
+            // it, so silently accepting it would bypass both the field's own
+            // configuration and the anti-fraud pipeline below entirely. It
+            // must go through submitData() once connectivity allows instead.
+            if ($form->requires_photo || $form->requires_signature) {
+                $errors[] = [
+                    'form_id' => $submissionData['form_id'],
+                    'error' => 'This form requires a photo or signature and cannot be synced without them — submit it once online.',
+                ];
+                continue;
+            }
+            if ($form->requires_gps && (empty($submissionData['gps_lat']) || empty($submissionData['gps_lng']))) {
+                $errors[] = [
+                    'form_id' => $submissionData['form_id'],
+                    'error' => 'This form requires GPS coordinates.',
+                ];
+                continue;
+            }
+
+            $activityId = $submissionData['activity_id'] ?? null;
+            if ($activityId !== null) {
+                $activity = Activity::find($activityId);
+                $isAssigned = $activity && (
+                    $activity->responsible_id === $user->id
+                    || $activity->assignees()->where('users.id', $user->id)->exists()
+                );
+                if (!$isAssigned) {
+                    abort(403, 'This activity is not assigned to you');
+                }
+            }
+
+            if ($this->agentAlreadySubmitted($form, $user->id)) {
+                $errors[] = [
+                    'form_id' => $submissionData['form_id'],
+                    'error' => 'Vous avez déjà soumis ce formulaire.',
+                ];
+                continue;
+            }
+
             try {
-                $form = FieldForm::find($submissionData['form_id']);
-                
                 $submission = $form->submissions()->create([
                     'agent_id' => $user->id,
+                    'activity_id' => $activityId,
                     'data_json' => $submissionData['data_json'],
                     'gps_lat' => $submissionData['gps_lat'] ?? null,
                     'gps_lng' => $submissionData['gps_lng'] ?? null,
+                    'captured_at' => $submissionData['captured_at'] ?? now(),
                     'status' => 'synced',
                     'synced_at' => now(),
                 ]);
+
+                // Same anti-fraud pipeline as submitData() — the GPS-bounds
+                // check still applies here even without photos, closing the
+                // bypass this endpoint used to leave wide open.
+                ValidateFieldSubmissionEvidenceJob::dispatch($submission->id);
 
                 $syncedCount++;
             } catch (\Exception $e) {
@@ -236,15 +588,20 @@ class FieldController extends \App\Http\Controllers\Controller
     /**
      * Get submission location map data
      */
-    public function getLocationData(Project $project): JsonResponse
+    public function getLocationData(Request $request, Project $project): JsonResponse
     {
         $this->authorizeProject($project);
+        $this->authorize('viewAny', [FieldSubmission::class, $project]);
+
+        $user = $request->user();
 
         $submissions = $project->fieldForms()
             ->with('submissions')
             ->get()
             ->flatMap(fn($form) => $form->submissions)
             ->filter(fn($s) => $s->gps_lat && $s->gps_lng)
+            // field_agent only ever sees their own points on the map.
+            ->filter(fn($s) => $user->role !== 'field_agent' || $s->agent_id === $user->id)
             ->map(fn($s) => [
                 'id' => $s->id,
                 'lat' => $s->gps_lat,
@@ -259,13 +616,4 @@ class FieldController extends \App\Http\Controllers\Controller
         ]);
     }
 
-    /**
-     * Authorize project access
-     */
-    private function authorizeProject(Project $project): void
-    {
-        if ($project->org_id !== auth()->user()->org_id && auth()->user()->role !== 'super_admin') {
-            abort(403, 'Unauthorized access');
-        }
-    }
 }

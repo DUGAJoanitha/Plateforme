@@ -26,6 +26,12 @@
 	<string>$(FLUTTER_BUILD_NUMBER)</string>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
+	<key>NSCameraUsageDescription</key>
+	<string>NEXOVA a besoin d'accéder à l'appareil photo pour joindre des photos aux collectes terrain.</string>
+	<key>NSPhotoLibraryUsageDescription</key>
+	<string>NEXOVA a besoin d'accéder à vos photos pour joindre des preuves aux collectes terrain.</string>
+	<key>NSLocationWhenInUseUsageDescription</key>
+	<string>NEXOVA a besoin de votre position pour géolocaliser les collectes terrain.</string>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>

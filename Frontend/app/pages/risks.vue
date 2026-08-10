@@ -1,11 +1,11 @@
 <template>
   <div class="p-6 md:p-8 space-y-8 antialiased">
-    <div class="flex items-center justify-between">
+    <div class="page-header">
       <div>
-        <h1 class="text-3xl font-bold text-gray-900" style="text-wrap: balance;">Gestion des Risques</h1>
-        <p class="text-sm text-gray-500 mt-1" style="text-wrap: pretty;">Identifiez et suivez les risques associés à vos projets et programmes.</p>
+        <h1 class="page-title" style="text-wrap: balance;">Gestion des Risques</h1>
+        <p class="page-subtitle" style="text-wrap: pretty;">Identifiez et suivez les risques associés à vos projets.</p>
       </div>
-      <button class="flex items-center gap-2 bg-brand-teal text-white text-sm font-semibold px-4 py-2 rounded-lg hover:bg-brand-dark-teal transition-colors active:scale-[0.96] shadow-sm min-h-[40px] min-w-[40px]">
+      <button class="btn-primary" :disabled="!selectedProjectId" @click="openCreate">
         <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
           <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 4v16m8-8H4" />
         </svg>
@@ -13,54 +13,188 @@
       </button>
     </div>
 
-    <!-- Risks Table / List -->
-    <div class="bg-white rounded-3xl shadow-sm overflow-hidden border border-transparent">
-      <div class="px-6 py-5 border-b border-gray-100 flex items-center justify-between">
-        <h2 class="font-bold text-gray-900" style="text-wrap: balance;">Registre des Risques</h2>
-        <div class="flex gap-2">
-          <button class="text-sm px-4 py-2 rounded-lg font-medium bg-gray-100 text-gray-900 active:scale-[0.96] transition-transform shadow-sm">Tous</button>
-          <button class="text-sm px-4 py-2 rounded-lg font-medium text-gray-500 hover:bg-gray-50 active:scale-[0.96] transition-colors">Critiques</button>
+    <!-- Project selector -->
+    <div class="flex items-center justify-between gap-3">
+      <div class="flex items-center gap-3">
+        <label class="text-xs font-semibold text-on-surface">Projet</label>
+        <select v-model="selectedProjectId" class="input-field w-auto min-w-[260px]" style="padding-top:8px;padding-bottom:8px" @change="loadRisks">
+          <option v-for="p in projects" :key="p.id" :value="p.id">{{ p.name }}</option>
+        </select>
+      </div>
+      <div class="flex rounded-lg overflow-hidden" style="border:1px solid #e7e8ea">
+        <button
+          class="px-3 py-1.5 text-xs font-semibold"
+          :style="viewMode === 'list' ? 'background:#16215a;color:#fff' : 'background:transparent;color:#16215a'"
+          @click="viewMode = 'list'"
+        >Liste</button>
+        <button
+          class="px-3 py-1.5 text-xs font-semibold"
+          :style="viewMode === 'matrix' ? 'background:#16215a;color:#fff' : 'background:transparent;color:#16215a'"
+          @click="viewMode = 'matrix'"
+        >Matrice</button>
+      </div>
+    </div>
+
+    <!-- Chart widgets — scoped to the selected project only -->
+    <div v-if="selectedProjectId" class="grid grid-cols-1 md:grid-cols-2 gap-4">
+      <BarChartWidget
+        title="Risques par niveau"
+        :labels="['Faible', 'Moyen', 'Élevé', 'Critique']"
+        :datasets="[{ label: 'Risques', data: riskLevelCounts, color: ['#2e7d32', '#c9963a', '#e08a3c', '#ba1a1a'] }]"
+      />
+      <div v-if="selectedProject" class="relative">
+        <GaugeWidget
+          title="Score de risque global du projet"
+          subtitle="Recalculé automatiquement chaque nuit à partir des données réelles du projet."
+          :value="selectedProject.risk_score || 0"
+          :max="100"
+          :thresholds="[{ upTo: 25, color: '#2e7d32' }, { upTo: 50, color: '#c9963a' }, { upTo: 75, color: '#e08a3c' }, { upTo: Infinity, color: '#ba1a1a' }]"
+        />
+      </div>
+    </div>
+
+    <div v-if="viewMode === 'matrix'" class="card">
+      <h2 class="font-display font-semibold text-sm text-on-surface mb-4">Matrice des risques</h2>
+      <div v-if="loading" class="text-sm" style="color:#8a9099">Chargement...</div>
+      <div v-else-if="!risks.length" class="text-sm" style="color:#8a9099">Aucun risque enregistré pour ce projet.</div>
+      <RiskMatrix v-else :risks="risks" />
+    </div>
+
+    <!-- AI risk suggestions — distinct from declared risks below, scoped to
+         the currently selected project only -->
+    <div v-if="selectedProjectId" class="card space-y-4">
+      <div class="flex items-center justify-between">
+        <h2 class="font-display font-semibold text-sm text-on-surface">Suggestions IA</h2>
+        <button class="btn-secondary" :disabled="regeneratingSuggestions" @click="regenerateSuggestions">
+          {{ regeneratingSuggestions ? 'Génération...' : 'Régénérer' }}
+        </button>
+      </div>
+      <p v-if="typeRequiredMessage" class="text-xs font-medium" style="color:#ba1a1a">{{ typeRequiredMessage }}</p>
+      <div v-if="loadingSuggestions" class="text-sm" style="color:#8a9099">Chargement...</div>
+      <div v-else-if="!suggestions.length" class="text-sm" style="color:#8a9099">Aucune suggestion en attente.</div>
+      <div v-else class="space-y-2">
+        <div v-for="s in suggestions" :key="s.id" class="flex items-center justify-between p-3 rounded-xl" style="border:1px solid #e7e8ea">
+          <div>
+            <p class="text-sm font-semibold" style="color:#16215a">{{ s.title }}</p>
+            <p class="text-xs mt-0.5" style="color:#16215a">{{ s.category }} · Probabilité {{ s.probability }}/5 · Impact {{ s.impact }}/5</p>
+            <p class="text-xs mt-1" style="color:#8a9099">{{ s.justification }}</p>
+          </div>
+          <div class="flex gap-2 flex-shrink-0">
+            <button class="text-xs font-semibold hover:underline" style="color:#4a8fa8" @click="acceptSuggestion(s)">Accepter</button>
+            <button class="text-xs font-semibold hover:underline" style="color:#ba1a1a" @click="rejectSuggestion(s)">Rejeter</button>
+          </div>
         </div>
+      </div>
+    </div>
+
+    <!-- Create/Edit form -->
+    <div v-if="formOpen" class="card space-y-4">
+      <h2 class="font-display font-semibold text-sm text-on-surface">{{ editingId ? 'Modifier le risque' : 'Déclarer un risque' }}</h2>
+      <div>
+        <label class="block text-xs font-semibold text-on-surface mb-1.5">Titre</label>
+        <input v-model="form.title" class="input-field" placeholder="Résumé court du risque" />
+      </div>
+      <div>
+        <label class="block text-xs font-semibold text-on-surface mb-1.5">Description</label>
+        <textarea v-model="form.description" class="input-field" rows="2" placeholder="Décrivez le risque"></textarea>
+      </div>
+      <div>
+        <label class="block text-xs font-semibold text-on-surface mb-1.5">Catégorie</label>
+        <select v-model="form.category" class="input-field">
+          <option v-for="c in categories" :key="c" :value="c">{{ c }}</option>
+        </select>
+      </div>
+      <div class="grid grid-cols-2 gap-4">
+        <div>
+          <label class="block text-xs font-semibold text-on-surface mb-1.5">Probabilité (1-5)</label>
+          <input v-model.number="form.probability" type="number" min="1" max="5" class="input-field" />
+        </div>
+        <div>
+          <label class="block text-xs font-semibold text-on-surface mb-1.5">Impact (1-5)</label>
+          <input v-model.number="form.impact" type="number" min="1" max="5" class="input-field" />
+        </div>
+      </div>
+      <div v-if="editingId">
+        <label class="block text-xs font-semibold text-on-surface mb-1.5">Mitigation (optionnel)</label>
+        <textarea v-model="form.mitigation" class="input-field" rows="2" placeholder="Plan de mitigation"></textarea>
+      </div>
+      <p v-if="formError" class="text-xs font-medium" style="color:#ba1a1a">{{ formError }}</p>
+      <div class="flex gap-2">
+        <button class="btn-primary" :disabled="saving" @click="saveRisk">
+          {{ saving ? 'Enregistrement...' : (editingId ? 'Enregistrer' : 'Déclarer') }}
+        </button>
+        <button class="btn-secondary" @click="formOpen = false">Annuler</button>
+      </div>
+    </div>
+
+    <!-- Risks Table / List -->
+    <div v-if="viewMode === 'list'" class="table-container">
+      <div class="px-6 py-5 flex items-center justify-between" style="border-bottom:1px solid #e7e8ea">
+        <h2 class="font-bold text-on-surface" style="text-wrap: balance;">Registre des Risques</h2>
       </div>
       <div class="overflow-x-auto">
         <table class="w-full text-left border-collapse">
           <thead>
-            <tr class="bg-gray-50">
-              <th class="px-6 py-4 text-xs font-semibold text-gray-500 uppercase tracking-wider">Risque</th>
-              <th class="px-6 py-4 text-xs font-semibold text-gray-500 uppercase tracking-wider">Projet / Programme</th>
-              <th class="px-6 py-4 text-xs font-semibold text-gray-500 uppercase tracking-wider">Probabilité</th>
-              <th class="px-6 py-4 text-xs font-semibold text-gray-500 uppercase tracking-wider">Impact</th>
-              <th class="px-6 py-4 text-xs font-semibold text-gray-500 uppercase tracking-wider">Criticité</th>
-              <th class="px-6 py-4"></th>
+            <tr>
+              <th class="table-header">Risque</th>
+              <th class="table-header">Probabilité</th>
+              <th class="table-header">Impact</th>
+              <th class="table-header">Criticité</th>
+              <th class="table-header">Statut</th>
+              <th class="table-header"></th>
             </tr>
           </thead>
-          <tbody class="divide-y divide-gray-100">
-            <tr v-for="(risk, index) in risks" :key="risk.id" 
-                class="hover:bg-gray-50 transition-colors"
-                :style="{ animationDelay: `${index * 50}ms` }">
+          <tbody>
+            <tr v-if="loading">
+              <td class="px-6 py-4 text-sm" colspan="6" style="color:#8a9099">Chargement...</td>
+            </tr>
+            <tr v-else-if="!risks.length">
+              <td class="px-6 py-4 text-sm" colspan="6" style="color:#8a9099">Aucun risque enregistré pour ce projet.</td>
+            </tr>
+            <tr v-for="(risk, index) in risks" v-else :id="`risk-${risk.id}`" :key="risk.id"
+                class="table-row"
+                :style="{ animationDelay: `${index * 50}ms`, background: highlightRiskId === risk.id ? 'rgba(136,69,49,0.08)' : undefined }">
               <td class="px-6 py-4">
-                <p class="text-sm font-bold text-gray-900" style="text-wrap: balance;">{{ risk.title }}</p>
-                <p class="text-xs text-gray-500 mt-1" style="text-wrap: pretty;">{{ risk.description }}</p>
+                <div class="flex items-center gap-2">
+                  <p class="text-sm font-bold text-on-surface" style="text-wrap: balance;">{{ risk.title || risk.description }}</p>
+                  <span v-if="risk.is_auto_detected" class="font-mono-label text-[10px] px-1.5 py-0.5 rounded" style="background:rgba(74, 143, 168,0.15);color:#4a8fa8" title="Détecté automatiquement par la plateforme à partir des données réelles du projet">Détecté auto</span>
+                </div>
+                <p v-if="risk.category" class="text-xs mt-0.5" style="color:#16215a">{{ risk.category }}</p>
+                <p v-if="risk.title" class="text-xs mt-1" style="color:#8a9099;text-wrap: pretty;">{{ risk.description }}</p>
+                <p v-if="risk.mitigation" class="text-xs mt-1" style="color:#8a9099;text-wrap: pretty;">Mitigation : {{ risk.mitigation }}</p>
               </td>
-              <td class="px-6 py-4 text-sm text-gray-600">{{ risk.context }}</td>
-              <td class="px-6 py-4 text-sm tabular-nums text-gray-900">{{ risk.probability }}%</td>
-              <td class="px-6 py-4 text-sm text-gray-900">{{ risk.impact }}</td>
+              <td class="px-6 py-4 text-sm tabular-nums text-on-surface">{{ risk.probability }}/5</td>
+              <td class="px-6 py-4 text-sm tabular-nums text-on-surface">{{ risk.impact }}/5</td>
               <td class="px-6 py-4">
-                <span :class="[
-                  'text-xs font-bold px-3 py-1 rounded-lg tabular-nums',
-                  risk.criticality === 'Élevée' ? 'bg-[#ba1a1a]/10 text-[#ba1a1a]' : 
-                  risk.criticality === 'Moyenne' ? 'bg-orange-100 text-orange-800' : 
-                  'bg-brand-teal/10 text-brand-teal'
-                ]">
-                  {{ risk.criticality }}
-                </span>
+                <span :class="['badge tabular-nums', levelBadge(risk.risk_level)]">{{ risk.risk_level }}</span>
+              </td>
+              <td class="px-6 py-4">
+                <select
+                  v-if="isManager"
+                  :value="risk.status" class="text-xs rounded-md px-2 py-1" style="background:#ffffff;border:1px solid #e7e8ea"
+                  @change="updateStatus(risk, $event.target.value)">
+                  <option value="identified">Identifié</option>
+                  <option value="monitoring">Sous surveillance</option>
+                  <option value="mitigated">Atténué</option>
+                  <option value="occurred">Survenu</option>
+                  <option value="closed">Clôturé</option>
+                </select>
+                <span v-else class="badge badge-neutral">{{ statusLabel(risk.status) }}</span>
               </td>
               <td class="px-6 py-4 text-right">
-                <button class="text-gray-400 hover:text-gray-900 transition-colors active:scale-[0.96] min-w-[40px] min-h-[40px] flex items-center justify-center">
-                  <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 5l7 7-7 7" />
-                  </svg>
-                </button>
+                <div class="flex items-center justify-end gap-2">
+                  <AIAssistantButton context-type="risk" :context-id="risk.id" label="Recommandation IA" />
+                  <button v-if="isManager" class="text-xs font-semibold hover:underline" style="color:#8a9099" @click="openEdit(risk)">
+                    Modifier
+                  </button>
+                  <button
+                    v-if="isManager"
+                    class="hover:text-on-surface transition-colors active:scale-[0.96] min-w-[40px] min-h-[40px] flex items-center justify-center" style="color:#ba1a1a" @click="removeRisk(risk)">
+                    <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                      <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" />
+                    </svg>
+                  </button>
+                </div>
               </td>
             </tr>
           </tbody>
@@ -71,14 +205,216 @@
 </template>
 
 <script setup>
+import { ref, reactive, computed, onMounted, nextTick } from 'vue'
+import BarChartWidget from '~/components/widgets/BarChartWidget.vue'
+import GaugeWidget from '~/components/widgets/GaugeWidget.vue'
+
 definePageMeta({ layout: 'default' })
 
-const risks = [
-  { id: 1, title: 'Retard de livraison matériel', description: 'Les équipements solaires sont bloqués à la douane.', context: 'Projet Électrification', probability: 80, impact: 'Majeur', criticality: 'Élevée' },
-  { id: 2, title: 'Dépassement de budget', description: 'Coût des matériaux de construction en hausse.', context: 'Programme Éducation', probability: 45, impact: 'Modéré', criticality: 'Moyenne' },
-  { id: 3, title: 'Désistement partenaire local', description: 'L\'ONG partenaire risque de se retirer suite à des restructurations.', context: 'Projet Eau Potable', probability: 15, impact: 'Critique', criticality: 'Faible' },
-  { id: 4, title: 'Intempéries saisonnières', description: 'Les fortes pluies pourraient retarder les travaux de voirie.', context: 'Programme Rural', probability: 60, impact: 'Modéré', criticality: 'Moyenne' },
-]
+const { currentUser } = useAuth()
+
+// Deep-link from a "risk_alert" notification (NotificationService) —
+// highlights and scrolls to the specific risk once the list has loaded.
+const highlightRiskId = ref(null)
+
+const projects = ref([])
+const selectedProjectId = ref(null)
+const risks = ref([])
+const loading = ref(true)
+const viewMode = ref('list')
+const formOpen = ref(false)
+const editingId = ref(null)
+const saving = ref(false)
+const formError = ref('')
+const categories = ['Logistique', 'Financier', 'Sécurité', 'Ressources humaines', 'Technique']
+const form = reactive({ title: '', description: '', category: categories[0], probability: 3, impact: 3, mitigation: '' })
+const suggestions = ref([])
+const loadingSuggestions = ref(false)
+const regeneratingSuggestions = ref(false)
+const typeRequiredMessage = ref('')
+
+// Matches RiskPolicy exactly: update/delete are both coordinator/se_manager/
+// super_admin only — no partial access for any other role on this module.
+const isManager = computed(() => ['coordinator', 'se_manager', 'super_admin'].includes(currentUser.value?.role))
+
+// Partie E.5: legacy projects (created before project_type existed) can't
+// get AI suggestions until a type is set — see the selector on the project page.
+const selectedProject = computed(() => projects.value.find((p) => p.id === selectedProjectId.value))
+
+const riskLevelCounts = computed(() => {
+  const byLevel = { LOW: 0, MEDIUM: 0, HIGH: 0, CRITICAL: 0 }
+  for (const r of risks.value) {
+    if (byLevel[r.risk_level] !== undefined) byLevel[r.risk_level]++
+  }
+  return [byLevel.LOW, byLevel.MEDIUM, byLevel.HIGH, byLevel.CRITICAL]
+})
+
+const statusLabels = {
+  identified: 'Identifié',
+  monitoring: 'Sous surveillance',
+  mitigated: 'Atténué',
+  occurred: 'Survenu',
+  closed: 'Clôturé',
+}
+const statusLabel = (status) => statusLabels[status] || status
+
+const levelBadge = (level) => ({
+  CRITICAL: 'badge-error',
+  HIGH: 'badge-warning',
+  MEDIUM: 'badge-brand',
+  LOW: 'badge-success',
+}[level] || 'badge-neutral')
+
+const loadRisks = async () => {
+  typeRequiredMessage.value = ''
+  if (!selectedProjectId.value) {
+    risks.value = []
+    return
+  }
+  loading.value = true
+  try {
+    const res = await apiFetch(`/v1/projects/${selectedProjectId.value}/risks`)
+    risks.value = res.data || []
+  } catch {
+    risks.value = []
+  } finally {
+    loading.value = false
+  }
+  await loadSuggestions()
+}
+
+const loadSuggestions = async () => {
+  if (!selectedProjectId.value) {
+    suggestions.value = []
+    return
+  }
+  loadingSuggestions.value = true
+  try {
+    const res = await apiFetch(`/v1/projects/${selectedProjectId.value}/risks/suggestions`)
+    suggestions.value = res.data || []
+  } catch {
+    suggestions.value = []
+  } finally {
+    loadingSuggestions.value = false
+  }
+}
+
+const regenerateSuggestions = async () => {
+  if (!selectedProject.value?.project_type) {
+    typeRequiredMessage.value = "Ce projet n'a pas de type défini. Choisissez un type de projet pour activer les suggestions IA."
+    return
+  }
+
+  typeRequiredMessage.value = ''
+  regeneratingSuggestions.value = true
+  try {
+    const res = await apiFetch(`/v1/projects/${selectedProjectId.value}/risks/generate-suggestions`, { method: 'POST' })
+    suggestions.value = res.data || []
+  } finally {
+    regeneratingSuggestions.value = false
+  }
+}
+
+const acceptSuggestion = async (s) => {
+  try {
+    await apiFetch(`/v1/risk-suggestions/${s.id}/accept`, { method: 'POST' })
+    suggestions.value = suggestions.value.filter(x => x.id !== s.id)
+    await loadRisks()
+  } catch {
+    // Left in the list — the user can retry.
+  }
+}
+
+const rejectSuggestion = async (s) => {
+  try {
+    await apiFetch(`/v1/risk-suggestions/${s.id}/reject`, { method: 'POST' })
+    suggestions.value = suggestions.value.filter(x => x.id !== s.id)
+  } catch {
+    // Left in the list — the user can retry.
+  }
+}
+
+const loadProjects = async () => {
+  try {
+    const res = await apiFetch('/v1/projects')
+    projects.value = res.data || []
+    if (projects.value.length) {
+      // Deep-link from the project detail page ("Voir les risques"), pre-filtered on it.
+      const route = useRoute()
+      const fromQuery = Number(route.query.project)
+      selectedProjectId.value = projects.value.some(p => p.id === fromQuery) ? fromQuery : projects.value[0].id
+      await loadRisks()
+
+      const highlightId = Number(route.query.risk)
+      if (highlightId && risks.value.some(r => r.id === highlightId)) {
+        viewMode.value = 'list' // the matrix view has no individually addressable row to scroll to
+        highlightRiskId.value = highlightId
+        await nextTick()
+        document.getElementById(`risk-${highlightId}`)?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+      }
+    } else {
+      loading.value = false
+    }
+  } catch {
+    projects.value = []
+    loading.value = false
+  }
+}
+
+const openCreate = () => {
+  editingId.value = null
+  form.title = ''
+  form.description = ''
+  form.category = categories[0]
+  form.probability = 3
+  form.impact = 3
+  form.mitigation = ''
+  formError.value = ''
+  formOpen.value = true
+}
+
+const openEdit = (risk) => {
+  editingId.value = risk.id
+  form.title = risk.title || ''
+  form.description = risk.description || ''
+  form.category = risk.category || categories[0]
+  form.probability = risk.probability
+  form.impact = risk.impact
+  form.mitigation = risk.mitigation || ''
+  formError.value = ''
+  formOpen.value = true
+}
+
+const saveRisk = async () => {
+  saving.value = true
+  formError.value = ''
+  try {
+    if (editingId.value) {
+      await apiFetch(`/v1/risks/${editingId.value}`, { method: 'PUT', body: { ...form } })
+    } else {
+      await apiFetch(`/v1/projects/${selectedProjectId.value}/risks`, { method: 'POST', body: { ...form } })
+    }
+    formOpen.value = false
+    await loadRisks()
+  } catch (error) {
+    formError.value = error?.data?.message || 'Vérifiez les champs du formulaire.'
+  } finally {
+    saving.value = false
+  }
+}
+
+const updateStatus = async (risk, status) => {
+  await apiFetch(`/v1/risks/${risk.id}`, { method: 'PUT', body: { status } })
+  await loadRisks()
+}
+
+const removeRisk = async (risk) => {
+  if (!confirm('Supprimer ce risque ?')) return
+  await apiFetch(`/v1/risks/${risk.id}`, { method: 'DELETE' })
+  await loadRisks()
+}
+
+onMounted(loadProjects)
 </script>
 
 <style scoped>

@@ -3,47 +3,42 @@
 namespace App\Http\Controllers\Auth;
 
 use App\Http\Resources\UserResource;
-use App\Models\User;
+use App\Services\TrustedDeviceService;
+use App\Services\TwoFactorService;
+use Illuminate\Auth\Events\Login;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
-use Illuminate\Support\Facades\Cache;
-use PragmaRX\Google2FA\Google2FA;
+use Illuminate\Support\Facades\Hash;
 
+/**
+ * @group 🔐 Authentification
+ *
+ * 2FA par code à usage unique envoyé par email (pas de TOTP/application d'authentification).
+ */
 class TwoFactorController extends \App\Http\Controllers\Controller
 {
+    public function __construct(
+        private readonly TwoFactorService $twoFactor,
+        private readonly TrustedDeviceService $trustedDevices,
+    ) {
+    }
+
     /**
-     * Enable 2FA for the authenticated user
-     * Returns QR code URL for setting up TOTP
+     * Start enabling 2FA: send a verification code to the user's email.
      */
     public function enableTwoFactor(Request $request): JsonResponse
     {
         $user = $request->user();
 
-        // Generate secret
-        $google2fa = new Google2FA();
-        $secret = $google2fa->generateSecretKey();
-
-        // Store secret temporarily in cache (expires in 15 minutes)
-        Cache::put('2fa_secret_' . $user->id, $secret, now()->addMinutes(15));
-
-        // Generate QR code URL
-        $qrCodeUrl = $google2fa->getQRCodeUrl(
-            config('app.name'),
-            $user->email,
-            $secret
-        );
+        $this->twoFactor->generateAndSend($user);
 
         return response()->json([
-            'message' => 'Scan this QR code with your authenticator app',
-            'qr_url' => $qrCodeUrl,
-            'secret' => $secret,
-            'setup_expires_at' => now()->addMinutes(15),
+            'message' => 'Un code de vérification a été envoyé à '.$user->email,
         ]);
     }
 
     /**
-     * Verify and confirm 2FA setup
-     * User must provide the code from their authenticator app
+     * Confirm 2FA setup with the code that was emailed.
      */
     public function verifyTwoFactorSetup(Request $request): JsonResponse
     {
@@ -52,128 +47,105 @@ class TwoFactorController extends \App\Http\Controllers\Controller
         ]);
 
         $user = $request->user();
-        $secret = Cache::get('2fa_secret_' . $user->id);
 
-        if (!$secret) {
+        if (! $this->twoFactor->verify($user, $request->code)) {
             return response()->json([
-                'error' => '2FA setup has expired. Please try again.',
+                'error' => 'Code invalide ou expiré.',
             ], 422);
         }
 
-        // Verify the code
-        $google2fa = new Google2FA();
-        if (!$google2fa->verifyKey($secret, $request->code)) {
-            return response()->json([
-                'error' => 'Invalid verification code.',
-            ], 422);
-        }
-
-        // Save the secret (encrypted)
         $user->update([
-            'two_factor_secret' => encrypt($secret),
             'two_factor_enabled' => true,
             'two_factor_confirmed_at' => now(),
         ]);
 
-        // Clear cache
-        Cache::forget('2fa_secret_' . $user->id);
-
         return response()->json([
-            'message' => '2FA has been enabled successfully',
+            'message' => 'La 2FA a été activée avec succès.',
             'user' => new UserResource($user),
         ]);
     }
 
     /**
-     * Verify 2FA code during login
-     * User provides the temporary token from login and the OTP code
+     * Resend the login-time OTP (e.g. if the user didn't receive the first email).
+     * Called with the temp_token issued by AuthController::login().
+     */
+    public function resendCode(Request $request): JsonResponse
+    {
+        $this->twoFactor->generateAndSend($request->user());
+
+        return response()->json([
+            'message' => 'Un nouveau code a été envoyé.',
+        ]);
+    }
+
+    /**
+     * Verify the login-time OTP and exchange the temp_token for a full access token.
      */
     public function verify2FACode(Request $request): JsonResponse
     {
         $request->validate([
             'code' => 'required|string|size:6',
+            'remember_device' => 'boolean',
         ]);
 
         $user = $request->user();
 
-        if (!$user->two_factor_enabled) {
+        if (! $user->two_factor_enabled) {
             return response()->json([
-                'error' => '2FA is not enabled for this account',
+                'error' => "La 2FA n'est pas activée pour ce compte.",
             ], 422);
         }
 
-        // Check if code was already used (replay attack prevention)
-        if (Cache::has('2fa_used_' . $user->id . '_' . $request->code)) {
+        if (! $this->twoFactor->verify($user, $request->code)) {
             return response()->json([
-                'error' => 'This code has already been used',
+                'error' => 'Code invalide ou expiré.',
             ], 422);
         }
 
-        // Verify the code
-        $google2fa = new Google2FA();
-        $secret = decrypt($user->two_factor_secret);
-
-        if (!$google2fa->verifyKey($secret, $request->code)) {
-            return response()->json([
-                'error' => 'Invalid verification code',
-            ], 422);
-        }
-
-        // Mark code as used (expires in 30 seconds)
-        Cache::put('2fa_used_' . $user->id . '_' . $request->code, true, now()->addSeconds(30));
-
-        // Create new access token
+        // The temp_token has served its purpose (proving the code reached this user) — replace it.
+        $request->user()->currentAccessToken()->delete();
         $token = $user->createToken('api-token', ['*'], now()->addHours(24))->plainTextToken;
+        event(new Login('sanctum', $user, false));
+
+        $deviceToken = null;
+        if ($request->boolean('remember_device')) {
+            $deviceToken = $this->trustedDevices->trust($user, $request);
+        }
 
         return response()->json([
-            'message' => 'Authentication successful',
+            'message' => 'Authentification réussie',
             'access_token' => $token,
             'token_type' => 'Bearer',
             'user' => new UserResource($user),
+            'device_token' => $deviceToken,
         ]);
     }
 
     /**
-     * Disable 2FA
-     * User must provide password and current 2FA code for verification
+     * Disable 2FA. Requires the current password as step-up confirmation
+     * (the request is already authenticated with a full access token).
      */
     public function disableTwoFactor(Request $request): JsonResponse
     {
         $request->validate([
             'password' => 'required|string',
-            'code' => 'required|string|size:6',
         ]);
 
         $user = $request->user();
 
-        // Verify password
-        if (!\Illuminate\Support\Facades\Hash::check($request->password, $user->password)) {
+        if (! Hash::check($request->password, $user->password)) {
             return response()->json([
-                'error' => 'Password is incorrect',
+                'error' => 'Mot de passe incorrect.',
             ], 422);
         }
 
-        // Verify current 2FA code
-        if ($user->two_factor_enabled) {
-            $google2fa = new Google2FA();
-            $secret = decrypt($user->two_factor_secret);
-
-            if (!$google2fa->verifyKey($secret, $request->code)) {
-                return response()->json([
-                    'error' => 'Invalid verification code',
-                ], 422);
-            }
-        }
-
-        // Disable 2FA
         $user->update([
-            'two_factor_secret' => null,
             'two_factor_enabled' => false,
             'two_factor_confirmed_at' => null,
         ]);
 
         return response()->json([
-            'message' => '2FA has been disabled',
+            'message' => 'La 2FA a été désactivée.',
         ]);
     }
 

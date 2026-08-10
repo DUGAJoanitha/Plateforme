@@ -1,0 +1,290 @@
+<?php
+
+namespace App\Http\Controllers\Api;
+
+use App\Concerns\AuthorizesOrganisation;
+use App\Http\Resources\RiskResource;
+use App\Jobs\GenerateRiskMitigationPlanJob;
+use App\Jobs\GenerateRiskSuggestionsJob;
+use App\Models\Project;
+use App\Models\Risk;
+use App\Models\RiskSuggestion;
+use App\Services\AIService;
+use App\Services\NotificationService;
+use Illuminate\Http\JsonResponse;
+use Illuminate\Http\Request;
+use Illuminate\Validation\Rule;
+
+/**
+ * @group ⚠️ Risques
+ *
+ * CRUD des risques projet. Le score (probabilité × impact) et le niveau
+ * sont calculés automatiquement par le modèle Risk.
+ */
+class RiskController extends \App\Http\Controllers\Controller
+{
+    use AuthorizesOrganisation;
+
+    public function __construct(
+        private readonly NotificationService $notifications,
+    ) {
+    }
+
+    public function index(Project $project): JsonResponse
+    {
+        $this->authorizeProject($project);
+        $this->authorize('viewAny', [Risk::class, $project]);
+
+        return response()->json([
+            'data' => RiskResource::collection($project->risks()->latest()->get()),
+        ]);
+    }
+
+    public function store(Request $request, Project $project): JsonResponse
+    {
+        $this->authorizeProject($project);
+        $this->authorize('create', [Risk::class, $project]);
+
+        $validated = $request->validate([
+            'title' => 'required|string|max:255',
+            'description' => 'required|string',
+            'category' => ['required', Rule::in(Risk::CATEGORIES)],
+            'probability' => 'required|integer|min:1|max:5',
+            'impact' => 'required|integer|min:1|max:5',
+            'status' => [Rule::in(['identified', 'monitoring', 'mitigated', 'occurred', 'closed'])],
+            'owner_id' => 'nullable|exists:users,id',
+            'identified_at' => 'nullable|date',
+        ]);
+
+        $risk = $project->risks()->create([
+            ...$validated,
+            'identified_by' => $request->user()->id,
+            'identified_at' => $validated['identified_at'] ?? now(),
+        ])->refresh();
+
+        // Never left blank for a human to compose — a plan of action is
+        // proposed automatically the moment the risk exists (can still be
+        // refined by hand afterwards via update()). Dispatched rather than
+        // called inline: the real LLM call can take several seconds, and
+        // blocking the response on it meant a client that timed out and
+        // retried could silently create a duplicate Risk. refresh() picks up
+        // the result when the queue is 'sync' (tests, and this job finishes
+        // before the response is built); on a real queue it's a no-op here —
+        // mitigation is still null in the response, filled in moments later.
+        GenerateRiskMitigationPlanJob::dispatch($risk->id);
+        $risk->refresh();
+
+        if ($risk->getRiskLevel() === 'CRITICAL') {
+            $this->notifications->notifyOrgRoles(
+                $project,
+                ['coordinator', 'se_manager'],
+                'risk_alert',
+                'Risque critique déclaré',
+                "Un risque critique a été déclaré sur \"{$project->name}\" : {$risk->description}",
+                "/risks?project={$project->id}&risk={$risk->id}",
+                ['risk_id' => $risk->id, 'project_id' => $project->id]
+            );
+        }
+
+        return response()->json([
+            'message' => 'Risque déclaré avec succès',
+            'data' => new RiskResource($risk),
+        ], 201);
+    }
+
+    public function show(Risk $risk): JsonResponse
+    {
+        $this->authorizeProject($risk->project);
+        $this->authorize('view', $risk);
+
+        $risk->load('histories.changedBy:id,name');
+
+        return response()->json([
+            'data' => new RiskResource($risk),
+        ]);
+    }
+
+    public function update(Request $request, Risk $risk): JsonResponse
+    {
+        $this->authorizeProject($risk->project);
+        $this->authorize('update', $risk);
+
+        $validated = $request->validate([
+            'title' => 'string|max:255',
+            'description' => 'string',
+            'category' => [Rule::in(Risk::CATEGORIES)],
+            'probability' => 'integer|min:1|max:5',
+            'impact' => 'integer|min:1|max:5',
+            'mitigation' => 'nullable|string',
+            'status' => [Rule::in(['identified', 'monitoring', 'mitigated', 'occurred', 'closed'])],
+            'owner_id' => 'nullable|exists:users,id',
+            'status_change_note' => 'nullable|string',
+        ]);
+
+        // Transient — read by Risk's updated() hook to log RiskHistory, never itself persisted.
+        $risk->statusChangeNote = $validated['status_change_note'] ?? null;
+        unset($validated['status_change_note']);
+
+        $wasCritical = $risk->getRiskLevel() === 'CRITICAL';
+        $risk->update($validated);
+
+        if (!$wasCritical && $risk->getRiskLevel() === 'CRITICAL') {
+            $this->notifications->notifyOrgRoles(
+                $risk->project,
+                ['coordinator', 'se_manager'],
+                'risk_alert',
+                'Risque devenu critique',
+                "Le risque \"{$risk->description}\" sur \"{$risk->project->name}\" est désormais classé critique.",
+                "/risks?project={$risk->project_id}&risk={$risk->id}",
+                ['risk_id' => $risk->id, 'project_id' => $risk->project_id]
+            );
+        }
+
+        return response()->json([
+            'message' => 'Risque mis à jour',
+            'data' => new RiskResource($risk),
+        ]);
+    }
+
+    /**
+     * GET /v1/projects/{project}/risks/summary — aggregate-only replacement
+     * for partner's now-blocked direct read access (Priority 0): a count,
+     * never individual risk detail (no title/description/mitigation).
+     *
+     * Distinct from Project::risk_score (the AIService composite 0-100
+     * score blending activities/budget/KPI/risks, shown on dashboards) —
+     * this summary is a plain count of declared risks in this module. The
+     * two intentionally coexist rather than merging into one number.
+     */
+    public function summary(Project $project): JsonResponse
+    {
+        $this->authorizeProject($project);
+        $this->authorize('viewSummary', [Risk::class, $project]);
+
+        return response()->json([
+            'data' => [
+                'active_risks_count' => $project->risks()->where('status', '!=', 'closed')->count(),
+                'critical_or_high_count' => $project->risks()
+                    ->where('status', '!=', 'closed')
+                    ->where('score', '>=', Risk::HIGH_THRESHOLD)
+                    ->count(),
+            ],
+        ]);
+    }
+
+    public function destroy(Risk $risk): JsonResponse
+    {
+        $this->authorizeProject($risk->project);
+        $this->authorize('delete', $risk);
+
+        $risk->delete();
+
+        return response()->json(['message' => 'Risque supprimé']);
+    }
+
+    /**
+     * GET /v1/projects/{project}/risks/suggestions — read-only list of
+     * pending AI suggestions, safe on every page load (never regenerates).
+     */
+    public function suggestions(Project $project): JsonResponse
+    {
+        $this->authorizeProject($project);
+        $this->authorize('viewAny', [Risk::class, $project]);
+
+        return response()->json([
+            'data' => RiskSuggestion::where('project_id', $project->id)->where('status', 'pending')->get(),
+        ]);
+    }
+
+    /**
+     * POST /v1/projects/{project}/risks/generate-suggestions — also the
+     * "Régénérer" button. Clears previous *pending* suggestions first;
+     * accepted/rejected/modified ones are left alone as history.
+     */
+    public function generateSuggestions(Project $project, AIService $aiService): JsonResponse
+    {
+        $this->authorizeProject($project);
+        $this->authorize('create', [Risk::class, $project]);
+
+        RiskSuggestion::where('project_id', $project->id)->where('status', 'pending')->delete();
+
+        try {
+            (new GenerateRiskSuggestionsJob($project->id))->handle($aiService);
+        } catch (\App\Exceptions\ProjectTypeRequiredException $e) {
+            abort(422, $e->getMessage());
+        }
+
+        return response()->json([
+            'data' => RiskSuggestion::where('project_id', $project->id)->where('status', 'pending')->get(),
+        ]);
+    }
+
+    /**
+     * POST /v1/risk-suggestions/{suggestion}/accept — creates the real Risk.
+     * identified_by is left null: that's what marks this Risk as
+     * AI-originated rather than manually declared (RiskController::store()
+     * always sets identified_by to the declaring user). Overriding any field
+     * marks the suggestion 'modified' instead of 'accepted'.
+     */
+    public function acceptSuggestion(Request $request, RiskSuggestion $suggestion): JsonResponse
+    {
+        $this->authorizeProject($suggestion->project);
+        $this->authorize('create', [Risk::class, $suggestion->project]);
+
+        if ($suggestion->status !== 'pending') {
+            abort(422, 'Cette suggestion a déjà été traitée.');
+        }
+
+        $validated = $request->validate([
+            'title' => 'nullable|string|max:255',
+            'category' => ['nullable', Rule::in(Risk::CATEGORIES)],
+            'probability' => 'nullable|integer|min:1|max:5',
+            'impact' => 'nullable|integer|min:1|max:5',
+        ]);
+
+        $final = [
+            'title' => $validated['title'] ?? $suggestion->title,
+            'category' => $validated['category'] ?? $suggestion->category,
+            'probability' => $validated['probability'] ?? $suggestion->probability,
+            'impact' => $validated['impact'] ?? $suggestion->impact,
+        ];
+        $wasModified = $final['title'] !== $suggestion->title
+            || $final['category'] !== $suggestion->category
+            || $final['probability'] !== $suggestion->probability
+            || $final['impact'] !== $suggestion->impact;
+
+        $risk = $suggestion->project->risks()->create([
+            ...$final,
+            'description' => $suggestion->justification,
+            'identified_by' => null,
+            'identified_at' => now(),
+        ])->refresh();
+
+        GenerateRiskMitigationPlanJob::dispatch($risk->id);
+        $risk->refresh();
+
+        $suggestion->update(['status' => $wasModified ? 'modified' : 'accepted']);
+
+        return response()->json([
+            'message' => 'Risque créé à partir de la suggestion IA',
+            'data' => new RiskResource($risk),
+        ], 201);
+    }
+
+    /**
+     * POST /v1/risk-suggestions/{suggestion}/reject — nothing created.
+     */
+    public function rejectSuggestion(RiskSuggestion $suggestion): JsonResponse
+    {
+        $this->authorizeProject($suggestion->project);
+        $this->authorize('create', [Risk::class, $suggestion->project]);
+
+        if ($suggestion->status !== 'pending') {
+            abort(422, 'Cette suggestion a déjà été traitée.');
+        }
+
+        $suggestion->update(['status' => 'rejected']);
+
+        return response()->json(['message' => 'Suggestion rejetée']);
+    }
+}

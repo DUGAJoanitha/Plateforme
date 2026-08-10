@@ -2,10 +2,13 @@
 
 namespace Tests\Feature\Api;
 
+use App\Models\BudgetLine;
 use App\Models\Project;
+use App\Models\Risk;
 use App\Models\User;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Http;
+use Laravel\Sanctum\Sanctum;
 use Tests\TestCase;
 
 class AIControllerTest extends TestCase
@@ -28,7 +31,8 @@ class AIControllerTest extends TestCase
 
     public function test_it_can_predict_risks()
     {
-        $response = $this->actingAs($this->user)->postJson("/api/v1/projects/{$this->project->id}/ai/predict-risks");
+        Sanctum::actingAs($this->user, ['*']);
+        $response = $this->postJson("/api/v1/projects/{$this->project->id}/ai/predict-risks");
 
         $response->assertStatus(200);
         $response->assertJsonStructure([
@@ -41,9 +45,59 @@ class AIControllerTest extends TestCase
         ]);
     }
 
+    /**
+     * Regression test for the dead-code bug: calculateRiskScore() used to
+     * filter critical risks with `score >= 75`, but Risk::score caps at 25
+     * (probability × impact, both 1-5) — that threshold could never match,
+     * so a declared CRITICAL risk silently never affected the project's
+     * global AI risk score or its risk_factors. This would have caught it.
+     */
+    public function test_active_critical_risk_contributes_to_risk_score_and_appears_in_risk_factors(): void
+    {
+        Risk::factory()->create([
+            'project_id' => $this->project->id,
+            'probability' => 5,
+            'impact' => 5, // score = 25 → CRITICAL (Risk::CRITICAL_THRESHOLD = 20)
+            'status' => 'identified',
+            'description' => 'Rupture de stock du fournisseur principal',
+        ]);
+
+        Sanctum::actingAs($this->user, ['*']);
+        $response = $this->postJson("/api/v1/projects/{$this->project->id}/ai/predict-risks");
+
+        $response->assertStatus(200);
+        // No activities/budget/kpis on this project — the only possible
+        // contribution to risk_score is the critical-risk bucket (+5 for 1 risk).
+        $response->assertJsonPath('data.risk_score', 5);
+
+        $factors = collect($response->json('data.risk_factors'));
+        $declaredRiskFactor = $factors->firstWhere('type', 'declared_risk');
+        $this->assertNotNull($declaredRiskFactor, 'Expected a declared_risk factor for the active CRITICAL risk.');
+        $this->assertSame('CRITICAL', $declaredRiskFactor['severity']);
+        $this->assertStringContainsString('Rupture de stock du fournisseur principal', $declaredRiskFactor['description']);
+    }
+
+    public function test_closed_critical_risk_does_not_contribute_to_risk_score_or_factors(): void
+    {
+        Risk::factory()->create([
+            'project_id' => $this->project->id,
+            'probability' => 5,
+            'impact' => 5,
+            'status' => 'closed',
+        ]);
+
+        Sanctum::actingAs($this->user, ['*']);
+        $response = $this->postJson("/api/v1/projects/{$this->project->id}/ai/predict-risks");
+
+        $response->assertStatus(200);
+        $response->assertJsonPath('data.risk_score', 0);
+        $this->assertEmpty($response->json('data.risk_factors'));
+    }
+
     public function test_it_can_forecast_budget()
     {
-        $response = $this->actingAs($this->user)->postJson("/api/v1/projects/{$this->project->id}/ai/budget-forecast", [
+        Sanctum::actingAs($this->user, ['*']);
+        $response = $this->postJson("/api/v1/projects/{$this->project->id}/ai/budget-forecast", [
             'horizon_months' => 6
         ]);
 
@@ -56,6 +110,57 @@ class AIControllerTest extends TestCase
                 'will_over_budget',
             ]
         ]);
+    }
+
+    /**
+     * Fixed, hand-computed dataset: a project started exactly 4 months ago,
+     * with 40 000 spent out of 50 000 allocated.
+     *   burn_rate_monthly   = spent / months_elapsed          = 40000 / 4   = 10000
+     *   projected_spend     = spent + burn_rate * horizon(3)  = 40000 + 30000 = 70000
+     *   will_over_budget    = projected_spend(70000) > allocated(50000)     = true
+     *   months_until_depleted = remaining(10000) / burn_rate(10000)        = 1.0
+     */
+    public function test_forecast_budget_computes_correct_projection_for_known_dataset(): void
+    {
+        $project = Project::factory()->create([
+            'org_id' => $this->project->org_id,
+            'start_date' => now()->subMonths(4),
+        ]);
+        BudgetLine::factory()->create(['project_id' => $project->id, 'allocated' => 50000, 'spent' => 40000]);
+
+        Sanctum::actingAs($this->user, ['*']);
+        $response = $this->postJson("/api/v1/projects/{$project->id}/ai/budget-forecast", [
+            'horizon_months' => 3,
+        ]);
+
+        $response->assertStatus(200)
+            ->assertJsonPath('data.current_spent', 40000)
+            ->assertJsonPath('data.budget_allocated', 50000)
+            ->assertJsonPath('data.burn_rate_monthly', 10000)
+            ->assertJsonPath('data.projected_spend', 70000)
+            ->assertJsonPath('data.will_over_budget', true)
+            ->assertJsonPath('data.months_until_depleted', 1)
+            ->assertJsonPath('data.horizon_months', 3);
+    }
+
+    public function test_forecast_budget_does_not_flag_over_budget_when_projection_stays_under_allocation(): void
+    {
+        $project = Project::factory()->create([
+            'org_id' => $this->project->org_id,
+            'start_date' => now()->subMonths(4),
+        ]);
+        BudgetLine::factory()->create(['project_id' => $project->id, 'allocated' => 120000, 'spent' => 40000]);
+
+        Sanctum::actingAs($this->user, ['*']);
+        $response = $this->postJson("/api/v1/projects/{$project->id}/ai/budget-forecast", [
+            'horizon_months' => 3,
+        ]);
+
+        // burn_rate = 40000/4 = 10000 ; projected = 40000 + 30000 = 70000 <= 120000
+        $response->assertStatus(200)
+            ->assertJsonPath('data.projected_spend', 70000)
+            ->assertJsonPath('data.will_over_budget', false)
+            ->assertJsonPath('data.months_until_depleted', 8);
     }
 
     public function test_it_can_chat_with_ai()
@@ -71,12 +176,125 @@ class AIControllerTest extends TestCase
             ], 200)
         ]);
 
-        $response = $this->actingAs($this->user)->postJson("/api/v1/ai/chat", [
+        Sanctum::actingAs($this->user, ['*']);
+        $response = $this->postJson("/api/v1/ai/chat", [
             'message' => 'Comment améliorer ce projet ?',
             'project_id' => $this->project->id,
         ]);
 
         $response->assertStatus(200);
         $response->assertJsonPath('data.response', 'Voici la réponse de l\'IA.');
+    }
+
+    public function test_it_uses_gemini_when_gemini_key_is_configured(): void
+    {
+        config(['services.openai.key' => null, 'services.gemini.key' => 'test-gemini-key']);
+
+        Http::fake([
+            'generativelanguage.googleapis.com/*' => Http::response([
+                'candidates' => [
+                    ['content' => ['parts' => [['text' => 'Réponse de Gemini.']]]],
+                ],
+                'usageMetadata' => ['totalTokenCount' => 30],
+            ], 200),
+        ]);
+
+        Sanctum::actingAs($this->user, ['*']);
+        $response = $this->postJson('/api/v1/ai/chat', [
+            'message' => 'Comment améliorer ce projet ?',
+            'project_id' => $this->project->id,
+        ]);
+
+        $response->assertStatus(200);
+        $response->assertJsonPath('data.response', 'Réponse de Gemini.');
+
+        Http::assertSent(fn ($request) => str_contains($request->url(), 'generativelanguage.googleapis.com'));
+    }
+
+    /**
+     * The chat must reason over the CURRENT real state of the caller's
+     * organisation, not a canned script — this locks in that the live
+     * project/budget/activity data actually reaches the model as context,
+     * and that it stays scoped to the caller's own org (no cross-org leak,
+     * consistent with every other endpoint in this API).
+     */
+    public function test_chat_grounds_the_prompt_in_the_callers_own_organisation_data(): void
+    {
+        config(['services.openai.key' => null, 'services.gemini.key' => 'test-gemini-key']);
+
+        $this->project->update(['name' => 'Programme Eau Potable', 'budget_total' => 5000000]);
+        BudgetLine::factory()->create(['project_id' => $this->project->id, 'allocated' => 1000000, 'spent' => 300000]);
+
+        $otherOrg = \App\Models\Organisation::factory()->create();
+        $otherProject = Project::factory()->create(['org_id' => $otherOrg->id, 'name' => 'Projet Concurrent Confidentiel']);
+
+        Http::fake([
+            'generativelanguage.googleapis.com/*' => Http::response([
+                'candidates' => [['content' => ['parts' => [['text' => 'Réponse de Gemini.']]]]],
+                'usageMetadata' => ['totalTokenCount' => 30],
+            ], 200),
+        ]);
+
+        Sanctum::actingAs($this->user, ['*']);
+        $this->postJson('/api/v1/ai/chat', ['message' => 'Quel est le budget de ce projet ?'])
+            ->assertStatus(200);
+
+        Http::assertSent(function ($request) use ($otherProject) {
+            $body = json_encode($request->data());
+            $containsOwnData = str_contains($body, 'Programme Eau Potable') && str_contains($body, '1000000');
+            $leaksOtherOrg = str_contains($body, $otherProject->name);
+
+            return $containsOwnData && !$leaksOtherOrg;
+        });
+    }
+
+    public function test_chat_system_prompt_explains_the_platform_and_instructs_vous(): void
+    {
+        config(['services.openai.key' => null, 'services.gemini.key' => 'test-gemini-key']);
+
+        Http::fake([
+            'generativelanguage.googleapis.com/*' => Http::response([
+                'candidates' => [['content' => ['parts' => [['text' => 'Réponse de Gemini.']]]]],
+                'usageMetadata' => ['totalTokenCount' => 30],
+            ], 200),
+        ]);
+
+        Sanctum::actingAs($this->user, ['*']);
+        $this->postJson('/api/v1/ai/chat', ['message' => 'Bonjour'])->assertStatus(200);
+
+        Http::assertSent(function ($request) {
+            $systemInstruction = $request->data()['system_instruction']['parts'][0]['text'] ?? '';
+
+            return str_contains($systemInstruction, 'NEXOVA')
+                && str_contains($systemInstruction, 'Vouvoie')
+                && str_contains($systemInstruction, 'comptable');
+        });
+    }
+
+    /**
+     * The assistant must decline questions unrelated to the platform and
+     * redirect back to the project's own context, rather than answering as
+     * a general-purpose chatbot (recipes, trivia, jokes...).
+     */
+    public function test_chat_system_prompt_instructs_declining_off_topic_questions(): void
+    {
+        config(['services.openai.key' => null, 'services.gemini.key' => 'test-gemini-key']);
+
+        Http::fake([
+            'generativelanguage.googleapis.com/*' => Http::response([
+                'candidates' => [['content' => ['parts' => [['text' => 'Réponse de Gemini.']]]]],
+                'usageMetadata' => ['totalTokenCount' => 30],
+            ], 200),
+        ]);
+
+        Sanctum::actingAs($this->user, ['*']);
+        $this->postJson('/api/v1/ai/chat', ['message' => 'Raconte-moi une blague'])->assertStatus(200);
+
+        Http::assertSent(function ($request) {
+            $systemInstruction = $request->data()['system_instruction']['parts'][0]['text'] ?? '';
+
+            return str_contains($systemInstruction, "n'a aucun rapport")
+                && str_contains($systemInstruction, "ramène la conversation");
+        });
     }
 }

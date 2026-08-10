@@ -25,7 +25,16 @@ class ProjectResource extends JsonResource
             'risk_score' => $this->risk_score,
             'organisation_id' => $this->org_id,
             'programme_id' => $this->programme_id,
+            'project_type' => $this->project_type,
+            'project_type_label' => $this->typePreset()['label'] ?? null,
             'programme' => $this->whenLoaded('programme', fn() => new ProgrammeResource($this->programme)),
+            'custom_fields' => $this->custom_fields,
+            'members' => $this->whenLoaded('members', fn() => $this->members->map(fn ($u) => [
+                'id' => $u->id,
+                'name' => $u->name,
+                'role' => $u->role,
+                'avatar_url' => $u->avatar_url,
+            ])),
             'created_at' => $this->created_at,
             'updated_at' => $this->updated_at,
         ];

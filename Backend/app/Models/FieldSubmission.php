@@ -5,7 +5,23 @@ namespace App\Models;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
+use Illuminate\Database\Eloquent\Relations\HasMany;
+use Illuminate\Support\Facades\Storage;
 
+/**
+ * Naming correspondence (Priority 7 of the field-collection security
+ * correction — documented deliberately instead of renamed, since none of
+ * these are wrong, just inconsistent across the module, and renaming a
+ * live column is never worth the migration risk for a cosmetic fix):
+ *
+ * - "the user tied to this row" is named differently on every table that
+ *   has one: FieldSubmission.agent_id, Activity.responsible_id,
+ *   KPIMeasure.collected_by. All three are a plain FK to users.id.
+ * - FieldSubmission's FK to field_forms is the short form_id, while
+ *   FraudCheckResult's FK to field_submissions is the fully-qualified
+ *   field_submission_id — two different FK-naming conventions coexist in
+ *   this module.
+ */
 class FieldSubmission extends Model
 {
     use HasFactory;
@@ -19,7 +35,12 @@ class FieldSubmission extends Model
         'data_json',
         'gps_lat',
         'gps_lng',
+        'captured_at',
         'photos_json',
+        'photo_hashes',
+        'signature_url',
+        'signature_hash',
+        'ai_flags',
         'synced_at',
         'status',
         'validation_notes',
@@ -28,10 +49,70 @@ class FieldSubmission extends Model
     protected $casts = [
         'data_json' => 'json',
         'photos_json' => 'json',
+        'photo_hashes' => 'json',
+        'ai_flags' => 'json',
         'synced_at' => 'datetime',
+        'captured_at' => 'datetime',
         'gps_lat' => 'float',
         'gps_lng' => 'float',
     ];
+
+    // Flagged-submission review screen (Frontend/app/pages/field/review.vue)
+    // needs full URLs to actually display the photos/signature, not the raw
+    // storage paths, and signature_verified to show the tamper-check result
+    // without a second request.
+    protected $appends = ['photo_urls', 'signature_display_url', 'signature_verified'];
+
+    /**
+     * photos_json stores relative `public` disk paths — same
+     * defensive-double-encoding handling as recordKpiMeasureFromSubmission()
+     * for data_json, since photos_json has the same historical quirk.
+     */
+    public function getPhotoUrlsAttribute(): array
+    {
+        $paths = $this->photos_json ?? [];
+        if (is_string($paths)) {
+            $paths = json_decode($paths, true) ?? [];
+        }
+
+        return collect($paths)->map(fn ($path) => Storage::disk('public')->url($path))->all();
+    }
+
+    /**
+     * signature_url is the raw storage path (a real DB column, kept as-is)
+     * — this is the full, directly-renderable URL a reviewer's <img> needs.
+     */
+    public function getSignatureDisplayUrlAttribute(): ?string
+    {
+        return $this->signature_url ? Storage::disk('public')->url($this->signature_url) : null;
+    }
+
+    public function getSignatureVerifiedAttribute(): ?bool
+    {
+        return $this->verifySignatureIntegrity();
+    }
+
+    /**
+     * Recomputes the sha256 of the currently-stored signature file and
+     * compares it to signature_hash (recorded at submission time) — proves
+     * the file on disk is still exactly what the agent signed, not swapped
+     * afterward. Null (no signature captured, or the file is missing) means
+     * "nothing to verify", distinct from an actual mismatch — callers should
+     * treat those differently rather than both as "unverified".
+     */
+    public function verifySignatureIntegrity(): ?bool
+    {
+        if (!$this->signature_url || !$this->signature_hash) {
+            return null;
+        }
+
+        $path = Storage::disk('public')->path($this->signature_url);
+        if (!is_file($path)) {
+            return null;
+        }
+
+        return hash_file('sha256', $path) === $this->signature_hash;
+    }
 
     /**
      * Get the form this submission belongs to
@@ -39,6 +120,31 @@ class FieldSubmission extends Model
     public function form(): BelongsTo
     {
         return $this->belongsTo(FieldForm::class, 'form_id');
+    }
+
+    /**
+     * A form is always tied to one specific activity once created through
+     * the normal flow (FieldController::storeForm() requires activity_id) —
+     * it's that activity's one deliverable, so a clean (non-flagged, or a
+     * flagged one that turned out to be a false positive) submission closes
+     * the activity out. Called once evidence has actually cleared the
+     * anti-fraud check — see ValidateFieldSubmissionEvidenceJob's clean path
+     * and FieldController::clearFlag(). Never touches a 'cancelled'
+     * activity, and update() is a no-op if it's already 'completed' —
+     * Activity::updated()'s notifyManagersOfCompletion()/
+     * generateClosureReport() only fire on an actual status transition.
+     */
+    public function completeLinkedActivity(): void
+    {
+        $activityId = $this->form?->activity_id;
+        if ($activityId === null) {
+            return;
+        }
+
+        $activity = Activity::find($activityId);
+        if ($activity && $activity->status !== 'cancelled') {
+            $activity->update(['status' => 'completed', 'progress' => 100]);
+        }
     }
 
     /**
@@ -55,6 +161,14 @@ class FieldSubmission extends Model
     public function activity(): BelongsTo
     {
         return $this->belongsTo(Activity::class, 'activity_id');
+    }
+
+    /**
+     * Automated fraud/anomaly checks run against this submission (Priority 1).
+     */
+    public function fraudCheckResults(): HasMany
+    {
+        return $this->hasMany(FraudCheckResult::class, 'field_submission_id');
     }
 
     /**

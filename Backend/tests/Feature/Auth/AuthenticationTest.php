@@ -4,6 +4,7 @@ namespace Tests\Feature\Auth;
 
 use App\Models\User;
 use App\Models\Organisation;
+use Laravel\Sanctum\Sanctum;
 use Tests\TestCase;
 
 class AuthenticationTest extends TestCase
@@ -33,6 +34,74 @@ class AuthenticationTest extends TestCase
         $this->assertDatabaseHas('users', [
             'email' => 'john@example.com',
         ]);
+    }
+
+    /**
+     * Regression test: the previous regex's character class
+     * ([A-Za-z\d@$!%*?&]) silently rejected any password using a special
+     * character outside that closed list — '#' being the reported case —
+     * even though it otherwise met every strength requirement. Replaced with
+     * Laravel's native Password::min()->mixedCase()->numbers()->symbols(),
+     * which accepts any standard symbol.
+     */
+    public function test_user_can_register_with_a_password_containing_hash(): void
+    {
+        $organisation = Organisation::factory()->create();
+
+        $response = $this->postJson('/api/v1/auth/register', [
+            'name' => 'Jane Doe',
+            'email' => 'jane@example.com',
+            'password' => 'Amenuveve@#2007',
+            'password_confirmation' => 'Amenuveve@#2007',
+            'org_id' => $organisation->id,
+        ]);
+
+        $response->assertStatus(201);
+    }
+
+    /**
+     * Single-tenant reality: a self-registering user (the mobile "Sign up"
+     * flow) has no organisation picker — org_id is optional and defaults to
+     * the deployment's one organisation.
+     */
+    public function test_registering_without_an_org_id_defaults_to_the_only_organisation(): void
+    {
+        $organisation = Organisation::factory()->create();
+
+        $response = $this->postJson('/api/v1/auth/register', [
+            'name' => 'John Doe',
+            'email' => 'john@example.com',
+            'password' => 'SecurePass123!@',
+            'password_confirmation' => 'SecurePass123!@',
+        ]);
+
+        $response->assertStatus(201);
+        $this->assertDatabaseHas('users', [
+            'email' => 'john@example.com',
+            'org_id' => $organisation->id,
+            'role' => 'field_agent',
+        ]);
+    }
+
+    /**
+     * Self-registration must never let someone grant themselves an
+     * elevated role — only field_agent, matching AuthController::register's
+     * default. Any other role requires an admin (UserController::store).
+     */
+    public function test_cannot_self_register_as_an_elevated_role(): void
+    {
+        $organisation = Organisation::factory()->create();
+
+        $response = $this->postJson('/api/v1/auth/register', [
+            'name' => 'John Doe',
+            'email' => 'john@example.com',
+            'password' => 'SecurePass123!@',
+            'password_confirmation' => 'SecurePass123!@',
+            'org_id' => $organisation->id,
+            'role' => 'super_admin',
+        ]);
+
+        $response->assertStatus(422)->assertJsonValidationErrors('role');
     }
 
     /**
@@ -106,8 +175,8 @@ class AuthenticationTest extends TestCase
             'org_id' => $organisation->id,
         ]);
 
-        $response = $this->actingAs($user, 'sanctum')
-            ->getJson('/api/v1/auth/me');
+        Sanctum::actingAs($user, ['*']);
+        $response = $this->getJson('/api/v1/auth/me');
 
         $response->assertStatus(200)
             ->assertJson([
@@ -156,8 +225,8 @@ class AuthenticationTest extends TestCase
             'org_id' => $organisation->id,
         ]);
 
-        $response = $this->actingAs($user, 'sanctum')
-            ->postJson('/api/v1/auth/refresh', [
+        Sanctum::actingAs($user, ['*']);
+        $response = $this->postJson('/api/v1/auth/refresh', [
                 'refresh_token' => 'dummy_token'
             ]);
 

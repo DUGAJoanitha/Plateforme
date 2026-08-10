@@ -5,6 +5,7 @@ namespace App\Models;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
+use Illuminate\Database\Eloquent\Relations\BelongsToMany;
 use Illuminate\Database\Eloquent\Relations\HasMany;
 use Illuminate\Database\Eloquent\SoftDeletes;
 
@@ -18,12 +19,18 @@ class Project extends Model
         'name',
         'org_id',
         'programme_id',
+        'project_type',
         'budget_total',
         'start_date',
         'end_date',
         'status',
         'risk_score',
         'description',
+        'custom_fields',
+        'reference_lat_min',
+        'reference_lat_max',
+        'reference_lng_min',
+        'reference_lng_max',
     ];
 
     protected $casts = [
@@ -31,7 +38,37 @@ class Project extends Model
         'risk_score' => 'float',
         'start_date' => 'datetime',
         'end_date' => 'datetime',
+        'custom_fields' => 'json',
+        'reference_lat_min' => 'float',
+        'reference_lat_max' => 'float',
+        'reference_lng_min' => 'float',
+        'reference_lng_max' => 'float',
     ];
+
+    /**
+     * budget_total feeds project-wide financial KPIs (budget_line_id null —
+     * see KPI::syncFromBudget()) — resync them whenever it's edited, the
+     * same way BudgetLine::booted() resyncs on allocated/spent changes.
+     */
+    protected static function booted(): void
+    {
+        static::saved(function (Project $project) {
+            if (!$project->wasChanged('budget_total') || (float) $project->budget_total <= 0) {
+                return;
+            }
+
+            KPI::firstOrCreate(
+                ['project_id' => $project->id, 'type' => 'financial', 'budget_line_id' => null],
+                ['name' => 'Budget consommé', 'unit' => 'FCFA', 'frequency' => 'monthly', 'target_value' => 0, 'current_value' => 0]
+            );
+
+            $project->kpis()
+                ->where('type', 'financial')
+                ->whereNull('budget_line_id')
+                ->get()
+                ->each(fn (KPI $kpi) => $kpi->syncFromBudget());
+        });
+    }
 
     /**
      * Get the organisation that owns this project
@@ -47,6 +84,22 @@ class Project extends Model
     public function programme(): BelongsTo
     {
         return $this->belongsTo(Programme::class, 'programme_id');
+    }
+
+    /**
+     * config/project_types.php preset for this project's type — KPI
+     * templates, risk categories, and the extra_fields catalogue for the
+     * "+" picker. Returns null (not a fallback to "other") when project_type
+     * isn't set, so callers (AIService) can distinguish "legacy project,
+     * no type chosen yet" from "other" deliberately chosen.
+     */
+    public function typePreset(): ?array
+    {
+        if (!$this->project_type) {
+            return null;
+        }
+
+        return config('project_types.options')[$this->project_type] ?? null;
     }
 
     /**
@@ -95,5 +148,43 @@ class Project extends Model
     public function fieldForms(): HasMany
     {
         return $this->hasMany(FieldForm::class, 'project_id');
+    }
+
+    /**
+     * Get all discussion comments for this project
+     */
+    public function comments(): HasMany
+    {
+        return $this->hasMany(Comment::class, 'project_id');
+    }
+
+    /**
+     * Periodic quick status posts from team members (see CheckInController).
+     */
+    public function checkIns(): HasMany
+    {
+        return $this->hasMany(CheckIn::class, 'project_id');
+    }
+
+    /**
+     * Objectifs (OKR), distincts des KPI — voir GoalController.
+     */
+    public function goals(): HasMany
+    {
+        return $this->hasMany(Goal::class, 'project_id');
+    }
+
+    public function goalGroups(): HasMany
+    {
+        return $this->hasMany(GoalGroup::class, 'project_id');
+    }
+
+    /**
+     * Project team ("équipe" on the creation form) — same shape as
+     * Programme::members().
+     */
+    public function members(): BelongsToMany
+    {
+        return $this->belongsToMany(User::class, 'project_user');
     }
 }

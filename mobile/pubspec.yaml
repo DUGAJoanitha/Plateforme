@@ -35,6 +35,52 @@ dependencies:
   # Use with the CupertinoIcons class for iOS style icons.
   cupertino_icons: ^1.0.8
 
+  # Backend API client
+  http: ^1.2.2
+  # Secure storage for the Sanctum access token
+  flutter_secure_storage: ^9.2.2
+  # Legacy local persistence for the offline field-collection queue — kept
+  # only so FieldQueueService can migrate any pre-existing queued data out of
+  # it and into Hive on first launch after the upgrade.
+  shared_preferences: ^2.3.2
+  # Embedded DB for the offline field-collection queue: per-submission status
+  # (pending/syncing/synced/failed), not just an opaque JSON blob.
+  hive: ^2.2.3
+  hive_flutter: ^1.1.0
+  # Camera/gallery capture for field-evidence photos
+  image_picker: ^1.1.2
+  # GPS position capture for field submissions
+  geolocator: ^13.0.1
+  # Local IDs for queued offline field submissions
+  uuid: ^4.5.1
+  # Signature capture for field forms that require it (FieldForm.requires_signature)
+  signature: ^5.5.0
+  # Real-time notifications: raw WebSocket client used to speak the Pusher
+  # wire protocol directly to Laravel Reverb. The official pusher_channels_
+  # flutter package was tried first but only exposes Pusher Cloud's `cluster`
+  # config at the Dart API level in every published version (up to 2.6.0) —
+  # no custom host/port for a self-hosted server, so it can't reach Reverb at
+  # all on native platforms. web_socket_channel has no such restriction.
+  web_socket_channel: ^3.0.2
+  # Native local notifications — used to surface a real-time event as a
+  # system notification while the app is backgrounded (process still alive;
+  # this is a socket push, not FCM/APNs, so it can't wake up a killed app).
+  flutter_local_notifications: ^18.0.1
+  # Detects network loss/restore so the Reverb socket, the missed-
+  # notifications catch-up fetch, and the field-collection queue (see
+  # FieldCollectionScreen._onConnectivityChanged) all retry automatically
+  # when connectivity comes back.
+  connectivity_plus: ^6.1.0
+  # OS-level background task scheduling — lets the field-collection queue
+  # keep retrying even when the app isn't open (see
+  # core/services/background_sync_service.dart). Android runs this via
+  # WorkManager (periodic tasks floor at 15 minutes — an OS constraint, not
+  # a choice made here); iOS via BGTaskScheduler, which the OS grants
+  # opportunistically and does not guarantee will run at any particular
+  # interval, or at all if the user force-quits the app.
+  workmanager: ^0.5.2
+  table_calendar: ^3.2.0
+
 dev_dependencies:
   flutter_test:
     sdk: flutter
@@ -57,10 +103,8 @@ flutter:
   # the material Icons class.
   uses-material-design: true
 
-  # To add assets to your application, add an assets section, like this:
-  # assets:
-  #   - images/a_dot_burr.jpeg
-  #   - images/a_dot_ham.jpeg
+  assets:
+    - assets/images/
 
   # An image asset can refer to one or more resolution-specific "variants", see
   # https://flutter.dev/to/resolution-aware-images
@@ -87,3 +131,17 @@ flutter:
   #
   # For details regarding fonts from package dependencies,
   # see https://flutter.dev/to/font-from-package
+
+  # Hanken Grotesk, bundled locally (not via google_fonts) so the app works
+  # fully offline — important for the field-agent collection use case — and
+  # avoids google_fonts' path_provider dependency entirely.
+  fonts:
+    - family: Hanken Grotesk
+      fonts:
+        - asset: assets/fonts/HankenGrotesk-Regular.ttf
+        - asset: assets/fonts/HankenGrotesk-Medium.ttf
+          weight: 500
+        - asset: assets/fonts/HankenGrotesk-SemiBold.ttf
+          weight: 600
+        - asset: assets/fonts/HankenGrotesk-Bold.ttf
+          weight: 700

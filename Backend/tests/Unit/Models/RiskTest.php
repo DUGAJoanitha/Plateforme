@@ -93,12 +93,31 @@ class RiskTest extends TestCase
      */
     public function test_risk_status_values(): void
     {
-        $riskActive = Risk::factory()->create(['status' => 'monitored']);
+        $riskActive = Risk::factory()->create(['status' => 'monitoring']);
         $riskMitigated = Risk::factory()->create(['status' => 'mitigated']);
+        $riskOccurred = Risk::factory()->create(['status' => 'occurred']);
         $riskClosed = Risk::factory()->create(['status' => 'closed']);
 
-        $this->assertEquals('monitored', $riskActive->status);
+        $this->assertEquals('monitoring', $riskActive->status);
         $this->assertEquals('mitigated', $riskMitigated->status);
+        $this->assertEquals('occurred', $riskOccurred->status);
         $this->assertEquals('closed', $riskClosed->status);
+    }
+
+    /**
+     * Priority 2: closed_at is set automatically the moment status becomes
+     * 'closed', never before, and never overwritten on subsequent saves.
+     */
+    public function test_closed_at_is_set_automatically_when_status_becomes_closed(): void
+    {
+        $risk = Risk::factory()->create(['status' => 'monitoring']);
+        $this->assertNull($risk->closed_at);
+
+        $risk->update(['status' => 'closed']);
+        $this->assertNotNull($risk->fresh()->closed_at);
+
+        $firstClosedAt = $risk->fresh()->closed_at;
+        $risk->update(['mitigation' => 'Updated note']);
+        $this->assertEquals($firstClosedAt, $risk->fresh()->closed_at);
     }
 }

@@ -20,6 +20,7 @@ class Notification extends Model
         'read_at',
         'channel',
         'data_json',
+        'link',
     ];
 
     protected $casts = [

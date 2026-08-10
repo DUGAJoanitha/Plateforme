@@ -29,6 +29,9 @@ class UserFactory extends Factory
             'email_verified_at' => now(),
             'password' => static::$password ??= Hash::make('password'),
             'remember_token' => Str::random(10),
+            // Factory users are ready to use out of the box in tests; the
+            // forced-change flow is opted into explicitly where it's tested.
+            'must_change_password' => false,
         ];
     }
 

@@ -15,6 +15,8 @@ class AIRecommendation extends Model
     protected $fillable = [
         'project_id',
         'type',
+        'source_type',
+        'source_id',
         'content',
         'confidence',
         'generated_at',
