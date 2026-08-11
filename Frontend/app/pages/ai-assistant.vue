@@ -26,7 +26,7 @@
       </div>
       <div v-if="isLoading" class="flex w-full justify-start">
         <div class="rounded-b-xl rounded-tr-xl px-5 py-3.5 shadow-sm" style="background:#ffffff;color:#8a9099">
-          L'assistant réfléchit...
+          <AiTextLoading :texts="loadingTexts" />
         </div>
       </div>
     </div>
@@ -65,6 +65,7 @@ const messages = ref([])
 const newMessage = ref('')
 const isLoading = ref(false)
 const chatArea = ref(null)
+const loadingTexts = ['Réflexion...', 'Analyse de votre demande...', 'Traitement...', 'Presque...']
 
 const timestamp = () => new Date().toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' })
 
