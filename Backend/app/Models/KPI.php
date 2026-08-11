@@ -121,21 +121,35 @@ class KPI extends Model
     }
 
     /**
-     * Check if KPI is on track. The bar isn't fixed at 70% — a project
-     * already flagged as high-risk (Project::risk_score, the AIService
-     * composite 0-100 score) demands more headroom before a KPI counts as
-     * healthy: threshold = 70% - (risk_score / 10), clamped to [50%, 70%].
-     * risk_score 0 (or unset) keeps the original 70% bar; risk_score 100
-     * lowers it to 60% — the 50% floor guards against a threshold that
-     * would otherwise become meaninglessly low if risk_score ever exceeded
-     * its normal 0-100 range.
+         * The bar isn't fixed at 70% — a project already flagged as high-risk
+     * (Project::risk_score, the AIService composite 0-100 score) demands
+     * more headroom before a KPI counts as healthy: threshold =
+     * 70% - (risk_score / 10), clamped to [50%, 70%]. risk_score 0 (or
+     * unset) keeps the original 70% bar; risk_score 100 lowers it to 60% —
+     * the 50% floor guards against a threshold that would otherwise become
+     * meaninglessly low if risk_score ever exceeded its normal 0-100 range.
+     *
+     * Extracted as a pure static function (rather than inlined in
+     * isOnTrack()) so AIService::calculateRiskScore() can apply it to an
+     * explicitly-frozen risk_score instead of each KPI re-resolving
+     * project.risk_score for itself — see that method's own comment for why.
+     */
+    public static function onTrackThreshold(float $riskScore): float
+    {
+        return max(50, min(70, 70 - ($riskScore / 10)));
+    }
+
+    /**
+     * Check if KPI is on track against the project's current (live)
+     * risk_score. Fine for a dashboard read; AIService::calculateRiskScore()
+     * deliberately does NOT use this method when it recomputes risk_score
+     * itself — see that method's comment.
      */
     public function isOnTrack(): bool
     {
         $riskScore = $this->project?->risk_score ?? 0;
-        $threshold = max(50, min(70, 70 - ($riskScore / 10)));
 
-        return $this->calculatePerformance() >= $threshold;
+        return $this->calculatePerformance() >= self::onTrackThreshold($riskScore);
     }
 
     /**

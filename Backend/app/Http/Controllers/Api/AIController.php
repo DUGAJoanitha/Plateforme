@@ -43,17 +43,21 @@ class AIController extends Controller
 
         $result = $this->aiService->analyzeProject($project);
 
-        // Persister les recommandations en base
-        if (!empty($result['recommendations'])) {
-            foreach ($result['recommendations'] as $rec) {
-                AIRecommendation::create([
-                    'project_id'   => $project->id,
-                    'type'         => $rec['type'],
-                    'content'      => json_encode($rec),
-                    'confidence'   => $rec['priority'] === 'CRITICAL' ? 0.9 : 0.7,
-                    'generated_at' => now(),
-                ]);
-            }
+        // Persister les recommandations en base — même dédup que
+        // ScanProjectPredictions (AIRecommendation::upsertFor()) : relancer
+        // une analyse manuelle met à jour une recommandation non lue déjà
+        // émise pour ce même type plutôt que d'en empiler une nouvelle.
+        foreach ($result['recommendations'] ?? [] as $rec) {
+            AIRecommendation::upsertFor(
+                $project,
+                $rec['type'],
+                'manual_analysis',
+                null,
+                $rec['title'],
+                $rec['description'],
+                $rec['priority'],
+                $rec['priority'] === 'CRITICAL' ? 0.9 : 0.7
+            );
         }
 
         return response()->json([
@@ -72,8 +76,8 @@ class AIController extends Controller
 
         $result = $this->aiService->predictRisks($project);
 
-        // Mettre à jour le risk_score du projet
-        $project->update(['risk_score' => $result['risk_score']]);
+        // Mettre à jour le risk_score du projet + historiser (RiskScoreHistory)
+        $project->recordRiskScore($result['risk_score'], $result['risk_level'], $result['risk_factors']);
 
         return response()->json(['data' => $result]);
     }
@@ -93,6 +97,19 @@ class AIController extends Controller
         $result = $this->aiService->forecastBudget($project, $validated['horizon_months'] ?? 3);
 
         return response()->json(['data' => $result]);
+    }
+
+    /**
+     * GET /api/v1/projects/{project}/ai/budget-forecast/accuracy
+     * Compare les prévisions budgétaires passées (BudgetForecast) à la
+     * dépense réelle actuelle, pour mesurer la fiabilité du module de
+     * prévision dans le temps plutôt que de ne jamais la vérifier.
+     */
+    public function budgetForecastAccuracy(Project $project): JsonResponse
+    {
+        $this->authorizeProject($project);
+
+        return response()->json(['data' => $this->aiService->backtestBudgetForecasts($project)]);
     }
 
     /**

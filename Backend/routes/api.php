@@ -196,7 +196,6 @@ Route::middleware(['auth:sanctum', 'abilities:*', 'password.changed', 'onboardin
         Route::put('/{project}', [ProjectController::class, 'update']);
         Route::delete('/{project}', [ProjectController::class, 'destroy']);
         Route::get('/{project}/dashboard', [ProjectController::class, 'dashboard']);
-        Route::get('/{project}/risk-score', [ProjectController::class, 'riskScore']);
         Route::get('/{project}/performance-kpis', [ProjectController::class, 'performanceKpis']);
         Route::post('/{project}/duplicate', [ProjectController::class, 'duplicate']);
         Route::post('/{project}/team', [ProjectController::class, 'addTeamMember']);
@@ -276,6 +275,7 @@ Route::middleware(['auth:sanctum', 'abilities:*', 'password.changed', 'onboardin
             Route::post('/analyze', [AIController::class, 'analyze']);
             Route::post('/predict-risks', [AIController::class, 'predictRisks']);
             Route::post('/budget-forecast', [AIController::class, 'budgetForecast']);
+            Route::get('/budget-forecast/accuracy', [AIController::class, 'budgetForecastAccuracy']);
             Route::get('/recommendations', [AIController::class, 'recommendations']);
         });
 

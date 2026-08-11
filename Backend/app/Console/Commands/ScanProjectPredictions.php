@@ -67,12 +67,12 @@ class ScanProjectPredictions extends Command
     private function rescoreProject(Project $project): int
     {
         $result = $this->aiService->predictRisks($project);
-        $project->update(['risk_score' => $result['risk_score']]);
+        $project->recordRiskScore($result['risk_score'], $result['risk_level'], $result['risk_factors']);
 
         $headline = $this->aiService->describeFailureRisk($result['risk_score'], $result['risk_level']);
 
         if ($headline) {
-            $this->upsertRecommendation(
+            AIRecommendation::upsertFor(
                 $project,
                 'general_insight',
                 'failure_risk',
@@ -83,7 +83,7 @@ class ScanProjectPredictions extends Command
                 0.85
             );
         } else {
-            $this->resolveRecommendation($project, 'failure_risk', null);
+            AIRecommendation::resolveFor($project, 'failure_risk', null);
         }
 
         return 1;
@@ -97,11 +97,11 @@ class ScanProjectPredictions extends Command
             $forecast = $this->aiService->isActivityTrendingLate($activity);
 
             if (!$forecast) {
-                $this->resolveRecommendation($project, 'forecasted_delay', $activity->id);
+                AIRecommendation::resolveFor($project, 'forecasted_delay', $activity->id);
                 continue;
             }
 
-            $this->upsertRecommendation(
+            AIRecommendation::upsertFor(
                 $project,
                 'activity_delay',
                 'forecasted_delay',
@@ -125,11 +125,11 @@ class ScanProjectPredictions extends Command
             $suggestion = $this->aiService->suggestBudgetLineReduction($budgetLine, $project);
 
             if (!$suggestion) {
-                $this->resolveRecommendation($project, 'budget_reduction', $budgetLine->id);
+                AIRecommendation::resolveFor($project, 'budget_reduction', $budgetLine->id);
                 continue;
             }
 
-            $this->upsertRecommendation(
+            AIRecommendation::upsertFor(
                 $project,
                 'budget_warning',
                 'budget_reduction',
@@ -157,13 +157,13 @@ class ScanProjectPredictions extends Command
         // "KPI" recommendation to raise a second time.
         foreach ($project->kpis->where('type', 'project') as $kpi) {
             if ($kpi->isOnTrack()) {
-                $this->resolveRecommendation($project, 'kpi_off_track', $kpi->id);
+                AIRecommendation::resolveFor($project, 'kpi_off_track', $kpi->id);
                 continue;
             }
 
             $performance = round($kpi->calculatePerformance(), 1);
 
-            $this->upsertRecommendation(
+            AIRecommendation::upsertFor(
                 $project,
                 'kpi_trend',
                 'kpi_off_track',
@@ -179,58 +179,4 @@ class ScanProjectPredictions extends Command
         return $count;
     }
 
-    /**
-     * Same JSON shape as the pre-existing AIRecommendation writers
-     * (AIController::analyze(), ReportGenerationService) — content stays a
-     * JSON-encoded {type,title,description,priority}, so the PDF report
-     * template (already decodes it) keeps working unchanged.
-     */
-    private function upsertRecommendation(
-        Project $project,
-        string $type,
-        string $sourceType,
-        ?int $sourceId,
-        string $title,
-        string $description,
-        string $priority,
-        float $confidence
-    ): void {
-        $content = json_encode(compact('type', 'title', 'description', 'priority'), JSON_UNESCAPED_UNICODE);
-
-        $existing = AIRecommendation::where('project_id', $project->id)
-            ->where('source_type', $sourceType)
-            ->where('source_id', $sourceId)
-            ->whereNull('read_at')
-            ->first();
-
-        if ($existing) {
-            $existing->update(['content' => $content, 'confidence' => $confidence, 'generated_at' => now()]);
-
-            return;
-        }
-
-        AIRecommendation::create([
-            'project_id' => $project->id,
-            'type' => $type,
-            'source_type' => $sourceType,
-            'source_id' => $sourceId,
-            'content' => $content,
-            'confidence' => $confidence,
-            'generated_at' => now(),
-        ]);
-    }
-
-    /**
-     * The condition that raised this recommendation no longer holds —
-     * dismiss it the same way a human would once resolved, rather than
-     * leaving a stale recommendation sitting unread forever.
-     */
-    private function resolveRecommendation(Project $project, string $sourceType, ?int $sourceId): void
-    {
-        AIRecommendation::where('project_id', $project->id)
-            ->where('source_type', $sourceType)
-            ->where('source_id', $sourceId)
-            ->whereNull('read_at')
-            ->update(['read_at' => now()]);
-    }
 }

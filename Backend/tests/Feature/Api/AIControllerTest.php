@@ -3,8 +3,10 @@
 namespace Tests\Feature\Api;
 
 use App\Models\BudgetLine;
+use App\Models\KPI;
 use App\Models\Project;
 use App\Models\Risk;
+use App\Models\RiskScoreHistory;
 use App\Models\User;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Http;
@@ -92,6 +94,80 @@ class AIControllerTest extends TestCase
         $response->assertStatus(200);
         $response->assertJsonPath('data.risk_score', 0);
         $this->assertEmpty($response->json('data.risk_factors'));
+    }
+
+    /**
+     * Regression test for the risk_score <-> isOnTrack() decoupling
+     * (AIService::calculateRiskScore() now uses KPI::onTrackThreshold()
+     * against the project's PREVIOUS risk_score explicitly, instead of
+     * calling KPI::isOnTrack() — which itself reads project.risk_score).
+     * With no risk_score set yet, the threshold is the default 70%.
+     */
+    public function test_off_track_kpi_contributes_to_risk_score(): void
+    {
+        KPI::factory()->create([
+            'project_id' => $this->project->id,
+            'type' => 'project',
+            'target_value' => 100,
+            'current_value' => 50, // 50% performance, below the 70% default threshold
+        ]);
+
+        Sanctum::actingAs($this->user, ['*']);
+        $response = $this->postJson("/api/v1/projects/{$this->project->id}/ai/predict-risks");
+
+        $response->assertStatus(200)
+            ->assertJsonPath('data.risk_score', 20); // 1/1 KPI off-track * 20
+    }
+
+    /**
+     * Regression test: predict-risks used to only `$project->update(...)`,
+     * losing any explanation of why a project was at a given score on a
+     * given day. It must now also append a RiskScoreHistory row (see
+     * Project::recordRiskScore()).
+     */
+    public function test_predict_risks_records_risk_score_history(): void
+    {
+        Sanctum::actingAs($this->user, ['*']);
+        $response = $this->postJson("/api/v1/projects/{$this->project->id}/ai/predict-risks");
+
+        $response->assertStatus(200);
+        $this->assertSame(
+            round((float) $response->json('data.risk_score'), 1),
+            (float) RiskScoreHistory::where('project_id', $this->project->id)->latest('id')->first()->risk_score
+        );
+        $this->project->refresh();
+        $this->assertEquals($response->json('data.risk_score'), $this->project->risk_score);
+    }
+
+    /**
+     * AIService::backtestBudgetForecasts(): a forecast whose horizon hasn't
+     * elapsed yet must not be scored (no ground truth to compare against
+     * yet); once it matures it must be, against the project's live spend.
+     */
+    public function test_budget_forecast_accuracy_only_evaluates_matured_forecasts(): void
+    {
+        Sanctum::actingAs($this->user, ['*']);
+
+        // horizon_months=3, created "now" -> matures in 3 months, not yet.
+        $this->postJson("/api/v1/projects/{$this->project->id}/ai/budget-forecast", ['horizon_months' => 3])
+            ->assertStatus(200);
+
+        $response = $this->getJson("/api/v1/projects/{$this->project->id}/ai/budget-forecast/accuracy");
+
+        $response->assertStatus(200)
+            ->assertJsonPath('data.evaluated_count', 0)
+            ->assertJsonPath('data.pending_count', 1)
+            ->assertJsonPath('data.mean_absolute_percentage_error', null);
+
+        // Backdate the forecast so its horizon has now elapsed.
+        \App\Models\BudgetForecast::where('project_id', $this->project->id)
+            ->update(['created_at' => now()->subMonths(4)]);
+
+        $response = $this->getJson("/api/v1/projects/{$this->project->id}/ai/budget-forecast/accuracy");
+
+        $response->assertStatus(200)
+            ->assertJsonPath('data.evaluated_count', 1)
+            ->assertJsonPath('data.pending_count', 0);
     }
 
     public function test_it_can_forecast_budget()

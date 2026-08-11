@@ -44,4 +44,64 @@ class AIRecommendation extends Model
     {
         $this->update(['read_at' => now()]);
     }
+
+    /**
+     * Idempotent writer shared by every recommendation source
+     * (App\Console\Commands\ScanProjectPredictions, AIController::analyze()):
+     * re-running the same condition updates the existing unread
+     * recommendation in place instead of piling up duplicates. Dedup key is
+     * (project_id, type, source_type, source_id) — `type` is included so a
+     * single caller emitting several recommendation types under the same
+     * source_type (e.g. AIController::analyze()'s 'manual_analysis') doesn't
+     * collapse them into one.
+     */
+    public static function upsertFor(
+        Project $project,
+        string $type,
+        string $sourceType,
+        ?int $sourceId,
+        string $title,
+        string $description,
+        string $priority,
+        float $confidence
+    ): self {
+        $content = json_encode(compact('type', 'title', 'description', 'priority'), JSON_UNESCAPED_UNICODE);
+
+        $existing = static::where('project_id', $project->id)
+            ->where('type', $type)
+            ->where('source_type', $sourceType)
+            ->where('source_id', $sourceId)
+            ->whereNull('read_at')
+            ->first();
+
+        if ($existing) {
+            $existing->update(['content' => $content, 'confidence' => $confidence, 'generated_at' => now()]);
+
+            return $existing;
+        }
+
+        return static::create([
+            'project_id' => $project->id,
+            'type' => $type,
+            'source_type' => $sourceType,
+            'source_id' => $sourceId,
+            'content' => $content,
+            'confidence' => $confidence,
+            'generated_at' => now(),
+        ]);
+    }
+
+    /**
+     * The condition that raised a recommendation no longer holds — dismiss
+     * it the same way a human would once resolved, rather than leaving a
+     * stale recommendation sitting unread forever.
+     */
+    public static function resolveFor(Project $project, string $sourceType, ?int $sourceId): void
+    {
+        static::where('project_id', $project->id)
+            ->where('source_type', $sourceType)
+            ->where('source_id', $sourceId)
+            ->whereNull('read_at')
+            ->update(['read_at' => now()]);
+    }
 }

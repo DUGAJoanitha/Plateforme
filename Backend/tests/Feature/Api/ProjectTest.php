@@ -7,7 +7,6 @@ use App\Jobs\GenerateRiskSuggestionsJob;
 use App\Models\User;
 use App\Models\Organisation;
 use App\Models\Project;
-use App\Models\Risk;
 use Illuminate\Support\Facades\Queue;
 use Laravel\Sanctum\Sanctum;
 use Tests\TestCase;
@@ -246,27 +245,6 @@ class ProjectTest extends TestCase
         $this->assertSoftDeleted('projects', [
             'id' => $project->id,
         ]);
-    }
-
-    /**
-     * Regression test: ProjectController::riskScore()'s local getRiskLevel()
-     * used to threshold at 75/50/25, but the average it classifies is an
-     * average of Risk::score (capped at 25 each) — that average could never
-     * cross 75 or 50, so a project full of CRITICAL risks was always
-     * reported as LOW/MEDIUM. Thresholds now match Risk::CRITICAL_THRESHOLD.
-     */
-    public function test_risk_score_endpoint_classifies_critical_average_correctly(): void
-    {
-        $project = Project::factory()->create(['org_id' => $this->organisation->id]);
-        Risk::factory()->create(['project_id' => $project->id, 'probability' => 5, 'impact' => 5]); // score 25
-        Risk::factory()->create(['project_id' => $project->id, 'probability' => 5, 'impact' => 5]); // score 25
-
-        Sanctum::actingAs($this->user, ['*']);
-        $response = $this->getJson("/api/v1/projects/{$project->id}/risk-score");
-
-        $response->assertStatus(200)
-            ->assertJsonPath('risk_score', 25)
-            ->assertJsonPath('risk_level', 'CRITICAL');
     }
 
     /**

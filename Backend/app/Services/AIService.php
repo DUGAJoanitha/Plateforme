@@ -510,6 +510,54 @@ class AIService
     }
 
     /**
+     * Backtest des prévisions budgétaires : relit les snapshots persistés
+     * par forecastBudget() ci-dessus et mesure leur écart avec la réalité,
+     * pour ne pas se contenter de faire confiance à la dernière prévision
+     * sans jamais vérifier si les précédentes se sont avérées justes.
+     *
+     * Une prévision est "arrivée à échéance" quand created_at + horizon_months
+     * est dépassé. Limite assumée : "actual_spend" est lu en direct (l'état
+     * actuel des lignes budgétaires), pas un instantané pris exactement à la
+     * date d'échéance — il n'existe pas de table d'historique de dépense par
+     * date ; c'est la meilleure approximation disponible sans en créer une.
+     */
+    public function backtestBudgetForecasts(Project $project): array
+    {
+        $project->loadMissing('budgetLines');
+        $actualSpend = (float) $project->budgetLines->sum('spent');
+
+        $allForecasts = $project->budgetForecasts()->orderBy('created_at')->get();
+
+        $matured = $allForecasts->filter(
+            fn (BudgetForecast $f) => $f->created_at->copy()->addMonths($f->horizon_months)->lte(now())
+        );
+
+        $evaluated = $matured->map(function (BudgetForecast $f) use ($actualSpend) {
+            $projected = (float) $f->projected_spend;
+            $error = $projected > 0 ? abs($actualSpend - $projected) / $projected * 100 : null;
+
+            return [
+                'forecast_id' => $f->id,
+                'created_at' => $f->created_at->toISOString(),
+                'horizon_months' => $f->horizon_months,
+                'matured_at' => $f->created_at->copy()->addMonths($f->horizon_months)->toISOString(),
+                'projected_spend' => $projected,
+                'actual_spend' => $actualSpend,
+                'absolute_percentage_error' => $error !== null ? round($error, 1) : null,
+            ];
+        })->values();
+
+        $errors = $evaluated->pluck('absolute_percentage_error')->filter(fn ($e) => $e !== null);
+
+        return [
+            'evaluated_count' => $evaluated->count(),
+            'pending_count' => $allForecasts->count() - $evaluated->count(),
+            'mean_absolute_percentage_error' => $errors->isNotEmpty() ? round($errors->avg(), 1) : null,
+            'forecasts' => $evaluated->all(),
+        ];
+    }
+
+    /**
      * Chat conversationnel avec l'IA — branché sur l'état réel de la base
      * (org de l'utilisateur, tous ses projets, ou un projet précis en drill-
      * down). Le system prompt explique la plateforme et le workflow une
@@ -945,9 +993,17 @@ TONE;
             elseif ($burnRate > 60) $score += 10;
         }
 
-        // KPI hors trajectoire (+20)
+        // KPI hors trajectoire (+20). Seuil appliqué au risk_score PRÉCÉDENT
+        // du projet, figé explicitement ici plutôt que via KPI::isOnTrack()
+        // (qui résout project.risk_score tout seul) : ce risk_score est
+        // justement en train d'être recalculé par cette méthode, donc lire sa
+        // propre valeur en cours de calcul via un rechargement implicite
+        // (lazy-load) serait une dépendance circulaire fragile, correcte
+        // aujourd'hui seulement par accident d'ordre d'appel (voir
+        // KPI::onTrackThreshold()).
+        $previousRiskScore = (float) ($project->risk_score ?? 0);
         $kpis       = $project->kpis;
-        $offTrack   = $kpis->filter(fn($k) => !$k->isOnTrack())->count();
+        $offTrack   = $kpis->filter(fn($k) => $k->calculatePerformance() < KPI::onTrackThreshold($previousRiskScore))->count();
         $totalKpis  = max(1, $kpis->count());
         $score += ($offTrack / $totalKpis) * 20;
 
@@ -1061,9 +1117,22 @@ TONE;
         ];
     }
 
+    /**
+     * Same "strict JSON, no surrounding text" contract as
+     * analyzePhotoPlausibility() — reuses stripCodeFences() + json_decode
+     * rather than inventing a second parsing path. Bug fixed here: this used
+     * to return only 'summary', so AIController::analyze() (which only
+     * persists `if (!empty($result['recommendations']))`) silently created
+     * zero recommendations every time a real provider was configured — mock
+     * mode was the only path that ever actually produced any.
+     */
     private function callOpenAI(array $context, string $type): array
     {
-        $prompt = "Analyse ce projet de développement et fournis des recommandations : " . json_encode($context);
+        $prompt = "Analyse ce projet de développement et fournis des recommandations. "
+            . 'Réponds STRICTEMENT en JSON, sans texte autour ni bloc de code, au format : '
+            . '{"summary": "...", "recommendations": [{"type": "activity_delay|budget_warning|kpi_trend|general_insight", "title": "...", "description": "...", "priority": "LOW|MEDIUM|HIGH|CRITICAL"}]}. '
+            . 'Le tableau "recommendations" doit contenir au moins une entrée. '
+            . 'Données du projet : ' . json_encode($context);
 
         $result = $this->callAI('Tu es un expert en suivi-évaluation de projets de développement.', $prompt, 800);
 
@@ -1071,7 +1140,27 @@ TONE;
             return $this->mockAnalysis(new Project(), $context);
         }
 
-        return ['summary' => $result['response'], 'generated_at' => now()->toISOString(), 'mode' => $this->provider];
+        $parsed = json_decode($this->stripCodeFences($result['response']), true);
+
+        if (!is_array($parsed) || empty($parsed['recommendations']) || !is_array($parsed['recommendations'])) {
+            // The provider answered but didn't return valid/complete
+            // structured JSON — never surface an analysis with an empty
+            // recommendations list. Fall back to the deterministic
+            // rule-based recommendations, keeping whatever narrative text
+            // the provider did produce as the summary when available.
+            $fallback = $this->mockAnalysis(new Project(), $context);
+            $fallback['summary'] = $parsed['summary'] ?? $result['response'] ?? $fallback['summary'];
+            $fallback['mode'] = $this->provider;
+
+            return $fallback;
+        }
+
+        return [
+            'summary'         => $parsed['summary'] ?? '',
+            'recommendations' => $parsed['recommendations'],
+            'generated_at'    => now()->toISOString(),
+            'mode'            => $this->provider,
+        ];
     }
 
     /**

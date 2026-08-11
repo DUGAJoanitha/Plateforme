@@ -296,25 +296,6 @@ class ProjectController extends \App\Http\Controllers\Controller
     }
 
     /**
-     * Get project risk score (AI-based)
-     */
-    public function riskScore(Project $project): JsonResponse
-    {
-        $this->authorizeProject($project);
-
-        // Simple risk calculation (to be enhanced with AI)
-        $risks = $project->risks()->get();
-        $avgRiskScore = $risks->avg('score') ?? 0;
-
-        return response()->json([
-            'project_id' => $project->id,
-            'risk_score' => $avgRiskScore,
-            'risk_level' => $this->getRiskLevel($avgRiskScore),
-            'risks_count' => $risks->count(),
-        ]);
-    }
-
-    /**
      * KPI de Performance et d'Impact (catégorie 3) : taux d'atteinte des
      * objectifs (déjà exposé ailleurs — voir kpis.vue et le dashboard
      * SE-manager — repris ici pour composer le score d'impact), score
@@ -399,19 +380,5 @@ class ProjectController extends \App\Http\Controllers\Controller
             'message' => 'Project duplicated successfully',
             'data' => new ProjectResource($newProject),
         ], 201);
-    }
-
-    /**
-     * Get risk level label for an average of Risk.score values (each capped
-     * at 25 = 5×5 probability × impact) — thresholds must match
-     * Risk::CRITICAL_THRESHOLD/HIGH_THRESHOLD/MEDIUM_THRESHOLD, not a 0-100
-     * scale the average can never reach.
-     */
-    private function getRiskLevel($score): string
-    {
-        if ($score >= \App\Models\Risk::CRITICAL_THRESHOLD) return 'CRITICAL';
-        if ($score >= \App\Models\Risk::HIGH_THRESHOLD) return 'HIGH';
-        if ($score >= \App\Models\Risk::MEDIUM_THRESHOLD) return 'MEDIUM';
-        return 'LOW';
     }
 }

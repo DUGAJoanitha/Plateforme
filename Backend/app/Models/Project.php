@@ -143,6 +143,43 @@ class Project extends Model
     }
 
     /**
+     * Versioned history of risk_score snapshots — see RiskScoreHistory and
+     * recordRiskScore() below.
+     */
+    public function riskScoreHistory(): HasMany
+    {
+        return $this->hasMany(RiskScoreHistory::class, 'project_id');
+    }
+
+    /**
+     * Snapshots persisted by AIService::forecastBudget() on every call — see
+     * AIService::backtestBudgetForecasts(), which reads these back to score
+     * past forecasts against what actually happened.
+     */
+    public function budgetForecasts(): HasMany
+    {
+        return $this->hasMany(BudgetForecast::class, 'project_id');
+    }
+
+    /**
+     * Single entry point for persisting a newly-computed risk_score
+     * (AIService::predictRisks()/calculateRiskScore()) — updates the live
+     * column AND appends a RiskScoreHistory row in one place, so the two can
+     * never drift apart the way two separate `$project->update(...)` call
+     * sites (AIController::predictRisks(), ScanProjectPredictions) would.
+     */
+    public function recordRiskScore(float $riskScore, string $riskLevel, array $factors = []): void
+    {
+        $this->update(['risk_score' => $riskScore]);
+
+        $this->riskScoreHistory()->create([
+            'risk_score' => $riskScore,
+            'risk_level' => $riskLevel,
+            'factors' => $factors,
+        ]);
+    }
+
+    /**
      * Get all field forms for this project
      */
     public function fieldForms(): HasMany
