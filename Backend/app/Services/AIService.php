@@ -13,6 +13,7 @@ use App\Models\Risk;
 use App\Models\User;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Storage;
 
 class AIService
@@ -568,7 +569,16 @@ class AIService
      * refus poli qui ramène l'utilisateur au contexte du projet, plutôt
      * qu'une réponse générale de chatbot.
      */
-    public function chat(string $message, ?User $user = null, ?Project $project = null): array
+    /**
+     * $history : tour précédents de CETTE conversation (le frontend renvoie
+     * les derniers messages affichés à l'écran — voir ai-assistant.vue) au
+     * format [['role' => 'user'|'assistant', 'content' => string], ...],
+     * plus ancien en premier. Sans ça, chaque message repartait de zéro pour
+     * le modèle alors que l'UI affiche une conversation continue — une
+     * question de suivi ("et le mois prochain ?") recevait une réponse sans
+     * lien avec ce qui venait d'être dit.
+     */
+    public function chat(string $message, ?User $user = null, ?Project $project = null, array $history = []): array
     {
         if ($this->useMock) {
             return $this->mockChat($message, $project);
@@ -582,7 +592,7 @@ class AIService
             . json_encode($dataContext, JSON_UNESCAPED_UNICODE)
             . "\n\nQuestion de l'utilisateur : {$message}";
 
-        $result = $this->callAI($systemPrompt, $userContent, 700);
+        $result = $this->callAI($systemPrompt, $userContent, 700, $this->normalizeHistory($history));
 
         if ($result['failed']) {
             return ['response' => 'Le service IA est temporairement indisponible.', 'error' => true];
@@ -754,8 +764,15 @@ TONE;
      * Point d'entrée unique du widget IA contextuel (bouton ✨ "Analyser avec l'IA").
      * Construit un payload structuré selon le contexte, l'envoie à l'IA (ou au mode
      * mock) avec un system prompt adapté, et retourne la réponse à persister par l'appelant.
+     *
+     * $history : échanges précédents de la même AIConversation (voir
+     * AIController::contextualAnalyze()), rejoués vers le modèle — cette
+     * méthode persistait déjà l'historique en base et le renvoyait au
+     * frontend comme une conversation continue, mais ne le renvoyait
+     * jamais au modèle lui-même : chaque question de suivi était traitée
+     * sans aucun souvenir de ce qui venait d'être dit.
      */
-    public function contextualAnalyze(string $contextType, array $context, ?string $question = null): array
+    public function contextualAnalyze(string $contextType, array $context, ?string $question = null, array $history = []): array
     {
         [$systemPrompt, $payload] = match ($contextType) {
             'project'    => $this->buildProjectContext($context['project']),
@@ -779,7 +796,7 @@ TONE;
             ? "Contexte : " . json_encode($payload) . "\n\nQuestion : {$question}"
             : "Contexte : " . json_encode($payload) . "\n\nFournis une analyse et des recommandations concrètes.";
 
-        $result = $this->callAI($systemPrompt, $userContent, 700);
+        $result = $this->callAI($systemPrompt, $userContent, 700, $this->normalizeHistory($history));
 
         if ($result['failed']) {
             return [
@@ -1167,8 +1184,11 @@ TONE;
      * Point d'entrée unique vers le fournisseur IA actif (Gemini si configuré,
      * sinon OpenAI). Toujours utilisé plutôt qu'un appel HTTP direct, pour que
      * les deux fournisseurs restent interchangeables selon la clé présente en .env.
+     *
+     * $history : tours précédents de la conversation, déjà nettoyés par
+     * normalizeHistory() — voir chat()/contextualAnalyze().
      */
-    private function callAI(string $systemPrompt, string $userMessage, int $maxTokens = 700): array
+    private function callAI(string $systemPrompt, string $userMessage, int $maxTokens = 700, array $history = []): array
     {
         // A network-level failure (timeout, DNS, connection refused — as
         // opposed to an HTTP error status, which the providers' own
@@ -1178,46 +1198,86 @@ TONE;
         // caller already expects via the 'failed' flag.
         try {
             return $this->provider === 'gemini'
-                ? $this->callGemini($systemPrompt, $userMessage, $maxTokens)
-                : $this->callOpenAiChat($systemPrompt, $userMessage, $maxTokens);
+                ? $this->callGemini($systemPrompt, $userMessage, $maxTokens, $history)
+                : $this->callOpenAiChat($systemPrompt, $userMessage, $maxTokens, $history);
         } catch (\Illuminate\Http\Client\ConnectionException $e) {
+            Log::warning('AIService: connexion au fournisseur IA impossible', [
+                'provider' => $this->provider,
+                'model' => $this->model,
+                'exception' => $e->getMessage(),
+            ]);
+
             return ['response' => null, 'model' => $this->model, 'tokens_used' => null, 'failed' => true];
         }
     }
 
-    private function callOpenAiChat(string $systemPrompt, string $userMessage, int $maxTokens): array
+    /**
+     * Ne conserve que les derniers échanges (rôle user/assistant + contenu),
+     * bornés à $maxMessages — un historique illimité ferait grossir le coût
+     * en tokens (et le risque de dépasser un quota gratuit) à chaque tour
+     * d'une longue conversation. Filtre aussi tout ce qui n'a pas la forme
+     * attendue (ex: le champ 'at' d'AIConversation, ou un payload client
+     * malformé côté /ai/chat) plutôt que de le renvoyer tel quel au provider.
+     */
+    private function normalizeHistory(array $history, int $maxMessages = 6): array
     {
+        return collect($history)
+            ->filter(fn ($m) => is_array($m)
+                && in_array($m['role'] ?? null, ['user', 'assistant'], true)
+                && !empty($m['content']))
+            ->map(fn ($m) => ['role' => $m['role'], 'content' => (string) $m['content']])
+            ->values()
+            ->slice(-$maxMessages)
+            ->values()
+            ->all();
+    }
+
+    private function callOpenAiChat(string $systemPrompt, string $userMessage, int $maxTokens, array $history = []): array
+    {
+        $messages = [['role' => 'system', 'content' => $systemPrompt]];
+        foreach ($history as $turn) {
+            $messages[] = ['role' => $turn['role'], 'content' => $turn['content']];
+        }
+        $messages[] = ['role' => 'user', 'content' => $userMessage];
+
         $response = Http::withHeaders(['Authorization' => "Bearer {$this->apiKey}"])
             ->timeout(30)
             ->post('https://api.openai.com/v1/chat/completions', [
                 'model'    => $this->model,
-                'messages' => [
-                    ['role' => 'system', 'content' => $systemPrompt],
-                    ['role' => 'user', 'content' => $userMessage],
-                ],
+                'messages' => $messages,
                 'max_tokens' => $maxTokens,
             ]);
 
         $text = $response->json('choices.0.message.content');
+        $failed = $response->failed() || empty($text);
+
+        if ($failed) {
+            $this->logProviderFailure('openai', $response);
+        }
 
         return [
             'response'    => $text,
             'model'       => $this->model,
             'tokens_used' => $response->json('usage.total_tokens'),
-            'failed'      => $response->failed() || empty($text),
+            'failed'      => $failed,
         ];
     }
 
-    private function callGemini(string $systemPrompt, string $userMessage, int $maxTokens): array
+    private function callGemini(string $systemPrompt, string $userMessage, int $maxTokens, array $history = []): array
     {
+        $contents = [];
+        foreach ($history as $turn) {
+            // Gemini names the assistant's own turn 'model', not 'assistant'.
+            $contents[] = ['role' => $turn['role'] === 'assistant' ? 'model' : 'user', 'parts' => [['text' => $turn['content']]]];
+        }
+        $contents[] = ['role' => 'user', 'parts' => [['text' => $userMessage]]];
+
         $response = Http::timeout(30)
             ->post("https://generativelanguage.googleapis.com/v1beta/models/{$this->model}:generateContent?key={$this->apiKey}", [
                 'system_instruction' => [
                     'parts' => [['text' => $systemPrompt]],
                 ],
-                'contents' => [
-                    ['role' => 'user', 'parts' => [['text' => $userMessage]]],
-                ],
+                'contents' => $contents,
                 'generationConfig' => [
                     // gemini-flash-latest resolves to a "thinking" model that
                     // spends part of maxOutputTokens on invisible reasoning
@@ -1245,13 +1305,38 @@ TONE;
         // callAI()'s 'failed' flag routes to mockContextualResponse() instead
         // of surfacing a truncated fragment as if it were a complete answer.
         $truncated = $response->json('candidates.0.finishReason') === 'MAX_TOKENS';
+        $failed = $response->failed() || empty($text) || $truncated;
+
+        if ($failed) {
+            $this->logProviderFailure('gemini', $response, $truncated ? 'truncated (MAX_TOKENS)' : null);
+        }
 
         return [
             'response'    => $text,
             'model'       => $this->model,
             'tokens_used' => $response->json('usageMetadata.totalTokenCount'),
-            'failed'      => $response->failed() || empty($text) || $truncated,
+            'failed'      => $failed,
         ];
+    }
+
+    /**
+     * Every AI call site used to fail completely silently — the graceful
+     * "degrade to mock/rule-based" fallback is the right UX, but with zero
+     * logging, a revoked key, an exhausted quota, or a Google-side change
+     * would go unnoticed indefinitely. Never logs the request itself:
+     * Gemini's API key travels in the URL query string (unlike OpenAI's
+     * Authorization header), so only the response status/body are logged,
+     * never $response->effectiveUri().
+     */
+    private function logProviderFailure(string $provider, \Illuminate\Http\Client\Response $response, ?string $reason = null): void
+    {
+        Log::warning('AIService: appel au fournisseur IA en échec', [
+            'provider' => $provider,
+            'model' => $this->model,
+            'status' => $response->status(),
+            'reason' => $reason,
+            'body' => str($response->body())->limit(500)->toString(),
+        ]);
     }
 
     /**
@@ -1318,6 +1403,12 @@ TONE;
                 ? $this->callGeminiVision($systemPrompt, $userMessage, $base64Image, $mimeType, $maxTokens)
                 : $this->callOpenAiVision($systemPrompt, $userMessage, $base64Image, $mimeType, $maxTokens);
         } catch (\Illuminate\Http\Client\ConnectionException $e) {
+            Log::warning('AIService: connexion au fournisseur IA (vision) impossible', [
+                'provider' => $this->provider,
+                'model' => $this->model,
+                'exception' => $e->getMessage(),
+            ]);
+
             return ['response' => null, 'failed' => true];
         }
     }
@@ -1342,8 +1433,13 @@ TONE;
             ]);
 
         $text = $response->json('candidates.0.content.parts.0.text');
+        $failed = $response->failed() || empty($text);
 
-        return ['response' => $text, 'failed' => $response->failed() || empty($text)];
+        if ($failed) {
+            $this->logProviderFailure('gemini-vision', $response);
+        }
+
+        return ['response' => $text, 'failed' => $failed];
     }
 
     private function callOpenAiVision(string $systemPrompt, string $userMessage, string $base64Image, string $mimeType, int $maxTokens): array
@@ -1363,8 +1459,13 @@ TONE;
             ]);
 
         $text = $response->json('choices.0.message.content');
+        $failed = $response->failed() || empty($text);
 
-        return ['response' => $text, 'failed' => $response->failed() || empty($text)];
+        if ($failed) {
+            $this->logProviderFailure('openai-vision', $response);
+        }
+
+        return ['response' => $text, 'failed' => $failed];
     }
 
     private function getRiskLevel(float $score): string

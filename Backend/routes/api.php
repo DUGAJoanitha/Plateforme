@@ -272,7 +272,10 @@ Route::middleware(['auth:sanctum', 'abilities:*', 'password.changed', 'onboardin
 
         // ========== AI MODULE (nested under project) ==========
         Route::prefix('{project}/ai')->group(function () {
-            Route::post('/analyze', [AIController::class, 'analyze']);
+            // Only routes that actually call Gemini/OpenAI are throttled —
+            // predict-risks/budget-forecast/recommendations below are pure
+            // rule-based math or DB reads, no LLM cost to protect.
+            Route::post('/analyze', [AIController::class, 'analyze'])->middleware('throttle:15,1');
             Route::post('/predict-risks', [AIController::class, 'predictRisks']);
             Route::post('/budget-forecast', [AIController::class, 'budgetForecast']);
             Route::get('/budget-forecast/accuracy', [AIController::class, 'budgetForecastAccuracy']);
@@ -355,8 +358,11 @@ Route::middleware(['auth:sanctum', 'abilities:*', 'password.changed', 'onboardin
     // ========== AI GLOBAL ENDPOINTS ==========
     Route::prefix('ai')->group(function () {
         Route::get('/status', [AIController::class, 'status']);
-        Route::post('/chat', [AIController::class, 'chat']);
-        Route::post('/analyze', [AIController::class, 'contextualAnalyze']);
+        // throttle:15,1 — these two are the ones that actually call
+        // Gemini/OpenAI; a free-tier quota has no room for an unbounded
+        // client (or a bug in a retry loop) to burn it in minutes.
+        Route::post('/chat', [AIController::class, 'chat'])->middleware('throttle:15,1');
+        Route::post('/analyze', [AIController::class, 'contextualAnalyze'])->middleware('throttle:15,1');
         Route::delete('/recommendations/{recommendation}', [AIController::class, 'markRead']);
     });
 

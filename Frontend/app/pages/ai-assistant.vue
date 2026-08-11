@@ -78,6 +78,12 @@ const sendMessage = async () => {
   const text = newMessage.value.trim()
   if (!text || isLoading.value) return
 
+  // Snapshot the conversation so far (before pushing this new message) so the
+  // backend can replay it to the model — without this, each message was
+  // answered with no memory of what was just discussed, even though this UI
+  // displays a continuous thread.
+  const history = messages.value.slice(-10).map(m => ({ role: m.isBot ? 'assistant' : 'user', content: m.text }))
+
   messages.value.push({ isBot: false, text, timestamp: timestamp() })
   newMessage.value = ''
   isLoading.value = true
@@ -89,6 +95,7 @@ const sendMessage = async () => {
       body: {
         message: text,
         project_id: selectedProjectId.value,
+        history,
       },
     })
     messages.value.push({ isBot: true, text: res.data?.response || 'Désolé, je n\'ai pas pu générer de réponse.', timestamp: timestamp() })

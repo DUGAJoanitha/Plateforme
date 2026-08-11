@@ -288,6 +288,104 @@ class AIControllerTest extends TestCase
     }
 
     /**
+     * Regression test: /ai/chat used to send only the current message —
+     * every follow-up question was answered with zero memory of the
+     * conversation so far, even though the frontend displays a continuous
+     * thread. The `history` the frontend now sends must reach Gemini's
+     * `contents`, with 'assistant' mapped to Gemini's 'model' role.
+     */
+    public function test_chat_replays_history_to_gemini_as_conversation_turns(): void
+    {
+        config(['services.openai.key' => null, 'services.gemini.key' => 'test-gemini-key']);
+
+        Http::fake([
+            'generativelanguage.googleapis.com/*' => Http::response([
+                'candidates' => [['content' => ['parts' => [['text' => 'Réponse de Gemini.']]]]],
+                'usageMetadata' => ['totalTokenCount' => 30],
+            ], 200),
+        ]);
+
+        Sanctum::actingAs($this->user, ['*']);
+        $this->postJson('/api/v1/ai/chat', [
+            'message' => 'Et pour le mois prochain ?',
+            'history' => [
+                ['role' => 'user', 'content' => 'Quel est le budget consommé ?'],
+                ['role' => 'assistant', 'content' => 'Le budget est consommé à 40%.'],
+            ],
+        ])->assertStatus(200);
+
+        Http::assertSent(function ($request) {
+            $contents = $request->data()['contents'] ?? [];
+
+            // contents[2] (the current turn) is wrapped in the data-context
+            // preamble by AIService::chat() — only its tail is the raw message.
+            return count($contents) === 3
+                && $contents[0]['role'] === 'user' && $contents[0]['parts'][0]['text'] === 'Quel est le budget consommé ?'
+                && $contents[1]['role'] === 'model' && $contents[1]['parts'][0]['text'] === 'Le budget est consommé à 40%.'
+                && $contents[2]['role'] === 'user' && str_ends_with($contents[2]['parts'][0]['text'], 'Et pour le mois prochain ?');
+        });
+    }
+
+    /**
+     * Regression test: the contextual "✨ Analyser avec l'IA" widget
+     * persisted conversation history (AIConversation) and displayed it as a
+     * continuous thread, but never replayed it to the model — a second call
+     * on the same context+question was answered with no memory of the first.
+     */
+    public function test_contextual_analyze_replays_prior_exchange_to_gemini(): void
+    {
+        config(['services.openai.key' => null, 'services.gemini.key' => 'test-gemini-key']);
+
+        Http::fake([
+            'generativelanguage.googleapis.com/*' => Http::sequence()
+                ->push(['candidates' => [['content' => ['parts' => [['text' => 'Le budget est consommé à 40%.']]]]], 'usageMetadata' => ['totalTokenCount' => 20]])
+                ->push(['candidates' => [['content' => ['parts' => [['text' => 'Le mois prochain, il faudra ralentir.']]]]], 'usageMetadata' => ['totalTokenCount' => 20]]),
+        ]);
+
+        Sanctum::actingAs($this->user, ['*']);
+
+        $this->postJson('/api/v1/ai/analyze', [
+            'context_type' => 'dashboard',
+            'user_question' => 'Quel est le budget consommé ?',
+        ])->assertStatus(200);
+
+        $this->postJson('/api/v1/ai/analyze', [
+            'context_type' => 'dashboard',
+            'user_question' => 'Et pour le mois prochain ?',
+        ])->assertStatus(200);
+
+        Http::assertSentCount(2);
+        Http::assertSent(function ($request) {
+            $contents = $request->data()['contents'] ?? [];
+
+            // Only the second call should carry the first exchange as history.
+            // contents[2] (the current turn) is wrapped in "Contexte : ...\n\n
+            // Question : ..." by AIService::contextualAnalyze() — only its
+            // tail is the raw question.
+            return count($contents) === 3
+                && $contents[0]['parts'][0]['text'] === 'Quel est le budget consommé ?'
+                && $contents[1]['role'] === 'model' && $contents[1]['parts'][0]['text'] === 'Le budget est consommé à 40%.'
+                && str_ends_with($contents[2]['parts'][0]['text'], 'Et pour le mois prochain ?');
+        });
+    }
+
+    /**
+     * Regression test for the unthrottled AI endpoints: a real (billed /
+     * quota-limited) provider key must not be reachable an unbounded number
+     * of times per minute from a single account.
+     */
+    public function test_chat_endpoint_is_throttled(): void
+    {
+        Sanctum::actingAs($this->user, ['*']);
+
+        for ($i = 0; $i < 15; $i++) {
+            $this->postJson('/api/v1/ai/chat', ['message' => "Question {$i}"])->assertStatus(200);
+        }
+
+        $this->postJson('/api/v1/ai/chat', ['message' => 'Une de trop'])->assertStatus(429);
+    }
+
+    /**
      * The chat must reason over the CURRENT real state of the caller's
      * organisation, not a canned script — this locks in that the live
      * project/budget/activity data actually reaches the model as context,

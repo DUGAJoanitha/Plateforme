@@ -140,13 +140,20 @@ class AIController extends Controller
 
     /**
      * POST /api/v1/ai/chat
-     * Assistant IA conversationnel.
+     * Assistant IA conversationnel. Ce endpoint ne persiste rien côté
+     * serveur (pas de conversation_id) — c'est le frontend qui renvoie, à
+     * chaque appel, les derniers messages affichés à l'écran dans `history`
+     * pour que le modèle en garde le fil. Sans ce champ (ancien
+     * comportement), chaque message était traité isolément.
      */
     public function chat(Request $request): JsonResponse
     {
         $validated = $request->validate([
             'message'    => 'required|string|max:2000',
             'project_id' => 'nullable|exists:projects,id',
+            'history'    => 'nullable|array|max:20',
+            'history.*.role' => 'required_with:history|in:user,assistant',
+            'history.*.content' => 'required_with:history|string|max:2000',
         ]);
 
         $project = isset($validated['project_id'])
@@ -157,7 +164,7 @@ class AIController extends Controller
             $this->authorizeProject($project);
         }
 
-        $result = $this->aiService->chat($validated['message'], $request->user(), $project);
+        $result = $this->aiService->chat($validated['message'], $request->user(), $project, $validated['history'] ?? []);
 
         return response()->json(['data' => $result]);
     }
@@ -192,8 +199,11 @@ class AIController extends Controller
             default => [],
         };
 
-        $result = $this->aiService->contextualAnalyze($contextType, $context, $question);
-
+        // Fetched BEFORE calling the AI so its existing messages can be replayed
+        // as conversation history — this used to be persisted and shown to the
+        // user as a continuous thread, but never actually sent back to the
+        // model, so every follow-up question was answered with no memory of
+        // what was just discussed.
         $conversation = AIConversation::firstOrNew([
             'user_id' => $user->id,
             'context_type' => $contextType,
@@ -202,6 +212,9 @@ class AIController extends Controller
         if (!$conversation->exists) {
             $conversation->messages = [];
         }
+
+        $result = $this->aiService->contextualAnalyze($contextType, $context, $question, $conversation->messages ?? []);
+
         $conversation->appendExchange($question, $result['response']);
 
         return response()->json([
