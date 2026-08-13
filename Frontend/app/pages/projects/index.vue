@@ -50,11 +50,13 @@
           </div>
           <div class="md:col-span-2">
             <label class="block text-xs font-semibold text-on-surface mb-1.5">Description</label>
-            <textarea v-model="form.description" class="input-field" rows="2" placeholder="Description"></textarea>
+            <!-- Plan §3.6 — éditeur de texte enrichi (remplace le textarea). -->
+            <RichTextEditor v-model="form.description" placeholder="Description" />
           </div>
           <div>
             <label class="block text-xs font-semibold text-on-surface mb-1.5">Budget total (FCFA)</label>
-            <input v-model.number="form.budget_total" type="number" step="25" class="input-field" placeholder="0" />
+            <input v-model.number="form.budget_total" type="number" step="25" class="input-field" placeholder="0" :disabled="isCoordinator && editingId" />
+            <p v-if="isCoordinator && editingId" class="text-[11px] mt-1" style="color:#8a9099">Réservé au responsable S&amp;E / super administrateur.</p>
           </div>
           <div v-if="editingId">
             <label class="block text-xs font-semibold text-on-surface mb-1.5">Statut</label>
@@ -76,13 +78,39 @@
           <div class="grid grid-cols-2 gap-4">
             <div>
               <label class="block text-xs font-semibold text-on-surface mb-1.5">Début</label>
-              <input v-model="form.start_date" type="date" class="input-field" :min="editingId ? undefined : todayInput" />
+              <!-- Plan §1.1 — date antérieure autorisée (aucune borne minimale). -->
+              <input v-model="form.start_date" type="date" class="input-field" :disabled="isCoordinator && editingId" />
             </div>
             <div>
               <label class="block text-xs font-semibold text-on-surface mb-1.5">Fin</label>
-              <input v-model="form.end_date" type="date" class="input-field" :min="editingId ? undefined : (form.start_date || todayInput)" />
+              <input v-model="form.end_date" type="date" class="input-field" :min="form.start_date || undefined" :disabled="isCoordinator && editingId" />
             </div>
           </div>
+
+          <!-- Plan §1.5 — bailleur & zone géographique (optionnels). -->
+          <div>
+            <label class="block text-xs font-semibold text-on-surface mb-1.5">Bailleur (optionnel)</label>
+            <input v-model="form.funder_name" class="input-field" placeholder="Nom du bailleur / financeur" />
+          </div>
+          <div>
+            <label class="block text-xs font-semibold text-on-surface mb-1.5">Zone géographique (optionnel)</label>
+            <input v-model="form.geographic_zone" class="input-field" placeholder="Ex. Est, Région de Gao..." />
+          </div>
+
+          <!-- Plan §3.5 — bornes GPS de plausibilité (édition uniquement,
+               anti-fraude terrain). Les 4 champs vides = contrôle désactivé. -->
+          <template v-if="editingId">
+            <div class="md:col-span-2">
+              <label class="block text-xs font-semibold text-on-surface mb-1.5">Bornes GPS de plausibilité (optionnel)</label>
+              <p class="text-[11px] mb-2" style="color:#8a9099">Laisser vide pour désactiver le contrôle anti-fraude terrain.</p>
+              <div class="grid grid-cols-2 gap-4">
+                <input v-model.number="form.reference_lat_min" type="number" step="0.000001" class="input-field" placeholder="Latitude min" />
+                <input v-model.number="form.reference_lat_max" type="number" step="0.000001" class="input-field" placeholder="Latitude max" />
+                <input v-model.number="form.reference_lng_min" type="number" step="0.000001" class="input-field" placeholder="Longitude min" />
+                <input v-model.number="form.reference_lng_max" type="number" step="0.000001" class="input-field" placeholder="Longitude max" />
+              </div>
+            </div>
+          </template>
 
           <!-- Champs spécifiques au type choisi (config/project_types.php),
                ajoutés un par un via "+" — jamais tous actifs par défaut. -->
@@ -110,23 +138,16 @@
             </div>
           </div>
 
-          <!-- Team picker: only meaningful at creation, the update endpoint doesn't accept member_ids. -->
+          <!-- Plan §1.3 — équipe : multi-select avec recherche (badges/tags). -->
           <div v-if="!editingId" class="md:col-span-2">
-            <label class="block text-xs font-semibold text-on-surface mb-1.5">Équipe</label>
-            <div class="flex flex-wrap gap-2">
-              <label
-                v-for="u in orgUsers"
-                :key="u.id"
-                class="text-xs px-3 py-1.5 rounded-full flex items-center gap-1.5 cursor-pointer transition-all"
-                :style="form.member_ids.includes(u.id)
-                  ? 'background:rgba(136,69,49,0.12);color:#16215a;border:1px solid rgba(136,69,49,0.4);font-weight:600'
-                  : 'background:#fff;color:#8a9099;border:1px solid #e7e8ea'"
-              >
-                <input type="checkbox" :value="u.id" v-model="form.member_ids" class="hidden" />
-                {{ u.name }}
-              </label>
-              <p v-if="!orgUsers.length" class="text-xs" style="color:#8a9099">Aucun autre membre disponible.</p>
-            </div>
+            <UserMultiSelect
+              label="Équipe"
+              :users="orgUsers"
+              :model-value="form.member_ids"
+              placeholder="Rechercher un membre à ajouter..."
+              @update:model-value="form.member_ids = $event"
+            />
+            <p v-if="!orgUsers.length" class="text-xs mt-1" style="color:#8a9099">Aucun autre membre disponible.</p>
           </div>
         </div>
         <p v-if="formError" class="text-xs font-medium" style="color:#ba1a1a">{{ formError }}</p>
@@ -149,17 +170,43 @@
           : 'background:#fff;color:#8a9099;border:1px solid #e7e8ea'">
         {{ filter }}
       </button>
+      <!-- Plan §2.2 — bascule actifs/archivés (include_archived=only). -->
+      <div class="flex items-center gap-1 p-0.5 rounded-full" style="background:#eef0f2">
+        <button v-for="mode in ['actifs', 'archives']" :key="mode" @click="setArchivedMode(mode === 'archives')"
+          class="font-mono-label text-label-sm px-4 py-1.5 rounded-full transition-all duration-200"
+          :style="archivedMode === (mode === 'archives')
+            ? 'background:#16215a;color:#ffffff;font-weight:600'
+            : 'color:#8a9099'">
+          {{ mode === 'actifs' ? 'Actifs' : 'Archivés' }}
+        </button>
+      </div>
+      <!-- Plan §3.5 — bascule liste / carte SIG des projets. -->
+      <div class="flex items-center gap-1 p-0.5 rounded-full" style="background:#eef0f2">
+        <button v-for="v in ['grid', 'map']" :key="v" @click="setViewMode(v)"
+          class="font-mono-label text-label-sm px-4 py-1.5 rounded-full transition-all duration-200"
+          :style="viewMode === v
+            ? 'background:#16215a;color:#ffffff;font-weight:600'
+            : 'color:#8a9099'">
+          {{ v === 'grid' ? 'Liste' : 'Carte' }}
+        </button>
+      </div>
       <div class="ml-auto relative">
         <svg class="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4" fill="none" stroke="#8a9099" viewBox="0 0 24 24">
           <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0" />
         </svg>
-        <input v-model="search" type="text" placeholder="Rechercher un projet..." @keyup.enter="load"
+        <input v-model="search" type="text" placeholder="Rechercher un projet..." @keyup.enter="page = 1; load()"
                class="input-field pl-9 w-64 text-sm" style="padding-top:8px;padding-bottom:8px" />
       </div>
     </div>
 
+    <!-- Plan §3.5 — carte SIG des projets (Leaflet). -->
+    <div v-if="viewMode === 'map'">
+      <div v-if="loading" class="text-sm" style="color:#8a9099">Chargement...</div>
+      <ProjectsMap v-else :projects="mapProjects" />
+    </div>
+
     <!-- Projects Grid -->
-    <div v-if="loading" class="text-sm" style="color:#8a9099">Chargement...</div>
+    <div v-else-if="loading" class="text-sm" style="color:#8a9099">Chargement...</div>
     <div v-else-if="!filteredProjects.length" class="text-sm" style="color:#8a9099">Aucun projet trouvé.</div>
     <div v-else class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-5">
       <div v-for="project in filteredProjects" :key="project.id"
@@ -172,17 +219,26 @@
             </svg>
           </div>
           <div class="flex items-center gap-2">
-            <span class="badge" :class="statusBadge(project)">{{ statusLabel(project) }}</span>
-            <button v-if="canEditProject" class="text-[11px] font-semibold hover:underline" style="color:#8a9099" @click="openEdit(project)">
-              Modifier
+            <span v-if="project.archived_at" class="badge badge-neutral">Archivé</span>
+            <span v-else class="badge" :class="statusBadge(project)">{{ statusLabel(project) }}</span>
+            <!-- Plan §3.4 — indicateur de santé (risk_score), complémentaire du badge de statut. -->
+            <HealthBadge v-if="project.risk_score != null" :risk-score="project.risk_score" />
+            <button v-if="canRestoreProject && project.archived_at" class="text-[11px] font-semibold hover:underline" style="color:#16215a" @click="restoreProject(project)">
+              Restaurer
             </button>
-            <button v-if="canDeleteProject" class="text-[11px] font-semibold hover:underline" style="color:#ba1a1a" @click="removeProject(project)">
-              Supprimer
-            </button>
+            <template v-if="!project.archived_at">
+              <button v-if="canEditProject" class="text-[11px] font-semibold hover:underline" style="color:#8a9099" @click="openEdit(project)">
+                Modifier
+              </button>
+              <button v-if="canDeleteProject" class="text-[11px] font-semibold hover:underline" style="color:#ba1a1a" @click="removeProject(project)">
+                Supprimer
+              </button>
+            </template>
           </div>
         </div>
 
-        <NuxtLink :to="`/projects/${project.id}`" class="block group/title">
+        <h3 v-if="project.archived_at" class="font-display font-bold text-sm mb-1" style="color:#16215a">{{ project.name }}</h3>
+        <NuxtLink v-else :to="`/projects/${project.id}`" class="block group/title">
           <h3 class="font-display font-bold text-sm mb-1 transition-colors duration-200 group-hover/title:underline flex items-center gap-1.5" style="color:#16215a">
             {{ project.name }}
             <svg class="w-3.5 h-3.5 flex-shrink-0 opacity-0 group-hover/title:opacity-100 transition-opacity duration-200" fill="none" stroke="currentColor" viewBox="0 0 24 24">
@@ -190,9 +246,13 @@
             </svg>
           </h3>
         </NuxtLink>
-        <p class="text-xs mb-3 line-clamp-2" style="color:#8a9099">{{ project.description }}</p>
+        <p class="text-xs mb-3 line-clamp-2" style="color:#8a9099">{{ plainText(project.description) }}</p>
+        <p v-if="project.funder_name || project.geographic_zone" class="text-xs mb-3" style="color:#16215a">
+          {{ [project.funder_name ? `Bailleur : ${project.funder_name}` : '', project.geographic_zone ? `Zone : ${project.geographic_zone}` : ''].filter(Boolean).join(' · ') }}
+        </p>
+        <p v-if="project.archived_at" class="text-[11px] mb-3" style="color:#8a9099">Archivé le {{ formatDate(project.archived_at) }}</p>
 
-        <AIAssistantButton context-type="project" :context-id="project.id" label="Analyser avec l'IA" class="mb-4" />
+        <AIAssistantButton v-if="!project.archived_at" context-type="project" :context-id="project.id" label="Analyser avec l'IA" class="mb-4" />
 
         <div class="mb-4">
           <div class="flex justify-between text-xs mb-1.5">
@@ -215,6 +275,19 @@
         </div>
       </div>
     </div>
+
+    <!-- Plan §1.4 — pagination serveur. -->
+    <div v-if="meta.last_page > 1" class="flex items-center justify-center gap-3 pt-2">
+      <button class="btn-secondary" style="padding:6px 14px;font-size:12px" :disabled="page <= 1" @click="goToPage(page - 1)">
+        ← Précédent
+      </button>
+      <span class="font-mono-label text-xs tabular-nums" style="color:#8a9099">
+        Page {{ meta.current_page }} / {{ meta.last_page }}
+      </span>
+      <button class="btn-secondary" style="padding:6px 14px;font-size:12px" :disabled="page >= meta.last_page" @click="goToPage(page + 1)">
+        Suivant →
+      </button>
+    </div>
   </div>
 </template>
 
@@ -227,8 +300,15 @@ const { currentUser } = useAuth()
 
 const activeFilter = ref('Tous')
 const filters = ['Tous', 'En cours', 'Planifié', 'En retard', 'Terminé']
+const archivedMode = ref(false)
+// Plan §3.5 — vue carte (Leaflet) vs grille.
+const viewMode = ref('grid')
+const mapProjects = ref([])
 const search = ref('')
 const projects = ref([])
+// Plan §1.4 — pagination serveur (le backend pagine déjà, meta consommé ici).
+const page = ref(1)
+const meta = reactive({ total: 0, per_page: 15, current_page: 1, last_page: 1 })
 const programmes = ref([])
 const orgUsers = ref([])
 const loading = ref(true)
@@ -239,6 +319,8 @@ const formError = ref('')
 const form = reactive({
   name: '', description: '', budget_total: 0, start_date: '', end_date: '',
   status: 'planning', programme_id: null, project_type: '', custom_fields: {}, member_ids: [],
+  funder_name: '', geographic_zone: '',
+  reference_lat_min: null, reference_lat_max: null, reference_lng_min: null, reference_lng_max: null,
 })
 
 // ── Partie E: project type (replaces the organisation-sector-driven extra
@@ -290,6 +372,45 @@ const loadProjectTypes = async () => {
 // delete: coordinator/super_admin — se_manager can edit but not delete).
 const canEditProject = computed(() => ['coordinator', 'se_manager', 'super_admin'].includes(currentUser.value?.role))
 const canDeleteProject = computed(() => ['coordinator', 'super_admin'].includes(currentUser.value?.role))
+// Plan §2.3 — le coordinateur ne peut pas toucher au budget/dates au update.
+const isCoordinator = computed(() => currentUser.value?.role === 'coordinator')
+// Plan §2.1 — la restauration d'un projet archivé est réservée au super_admin
+// (ProjectPolicy::restore).
+const canRestoreProject = computed(() => currentUser.value?.role === 'super_admin')
+
+const setArchivedMode = (archived) => {
+  archivedMode.value = archived
+  page.value = 1
+  load()
+}
+
+const goToPage = (target) => {
+  page.value = Math.max(1, Math.min(target, meta.last_page))
+  load()
+}
+
+// Plan §3.5 — la carte a besoin de tout le jeu de projets (pas la page en
+// cours) ; on recharge en per_page large et on calcule l'avancement temporel
+// pour la popup.
+const setViewMode = (mode) => {
+  viewMode.value = mode
+  if (mode === 'map') loadMapData()
+}
+
+const loadMapData = async () => {
+  loading.value = true
+  try {
+    const params = ['per_page=500']
+    if (search.value) params.push(`search=${encodeURIComponent(search.value)}`)
+    if (archivedMode.value) params.push('include_archived=only')
+    const res = await apiFetch(`/v1/projects?${params.join('&')}`)
+    mapProjects.value = (res.data || []).map((p) => ({ ...p, progress_percent: timeProgress(p) }))
+  } catch {
+    mapProjects.value = []
+  } finally {
+    loading.value = false
+  }
+}
 
 const statusMap = {
   planning: { label: 'Planifié', badge: 'badge-planned' },
@@ -316,22 +437,36 @@ const timeProgress = (project) => {
   return Math.max(0, Math.min(100, Math.round(((now - start) / (end - start)) * 100)))
 }
 
-const todayInput = new Date().toISOString().slice(0, 10)
-
 const formatDate = (value) => value ? new Date(value).toLocaleDateString('fr-FR', { month: 'short', year: 'numeric' }) : '—'
 const formatBudget = (value) => value ? `${(value / 1000000).toFixed(1)}M FCFA` : '—'
 
+// Plan §3.6 — la description peut contenir du HTML (éditeur enrichi) ;
+// l'affichage en lecture le réduit à du texte pur (jamais de v-html brut).
+const plainText = (value) => {
+  if (!value) return ''
+  if (typeof document === 'undefined') return value.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim()
+  const el = document.createElement('div')
+  el.innerHTML = value
+  return el.textContent || ''
+}
+
 const filteredProjects = computed(() => {
-  if (activeFilter.value === 'Tous') return projects.value
+  if (archivedMode.value || activeFilter.value === 'Tous') return projects.value
   return projects.value.filter(p => statusLabel(p) === activeFilter.value)
 })
 
 const load = async () => {
   loading.value = true
   try {
-    const query = search.value ? `?search=${encodeURIComponent(search.value)}` : ''
+    const params = [`page=${page.value}`, `per_page=${meta.per_page}`]
+    if (search.value) params.push(`search=${encodeURIComponent(search.value)}`)
+    // Plan §2.2 — vue "Archivés" via include_archived=only.
+    if (archivedMode.value) params.push('include_archived=only')
+    const query = params.length ? `?${params.join('&')}` : ''
     const res = await apiFetch(`/v1/projects${query}`)
     projects.value = res.data || []
+    // Plan §1.4 — consume backend meta for the pagination controls.
+    if (res.meta) Object.assign(meta, res.meta)
   } catch {
     projects.value = []
   } finally {
@@ -371,6 +506,12 @@ const openCreate = () => {
   form.project_type = ''
   form.custom_fields = {}
   form.member_ids = []
+  form.funder_name = ''
+  form.geographic_zone = ''
+  form.reference_lat_min = null
+  form.reference_lat_max = null
+  form.reference_lng_min = null
+  form.reference_lng_max = null
   activeExtraFieldNames.value = []
   extraFieldPickerOpen.value = false
   formStep.value = 'type'
@@ -388,6 +529,12 @@ const openEdit = (project) => {
   form.start_date = toDateInput(project.start_date)
   form.end_date = toDateInput(project.end_date)
   form.status = project.status
+  form.funder_name = project.funder_name || ''
+  form.geographic_zone = project.geographic_zone || ''
+  form.reference_lat_min = project.reference_lat_min ?? null
+  form.reference_lat_max = project.reference_lat_max ?? null
+  form.reference_lng_min = project.reference_lng_min ?? null
+  form.reference_lng_max = project.reference_lng_max ?? null
   formStep.value = 'form'
   formError.value = ''
   formOpen.value = true
@@ -398,10 +545,20 @@ const saveProject = async () => {
   formError.value = ''
   try {
     if (editingId.value) {
-      const { name, description, budget_total, start_date, end_date, status } = form
+      // Plan §2.3 : pour le coordinateur, budget/dates sont désactivées dans
+      // le formulaire et le backend les ignore silencieusement de toute façon.
+      const { name, description, budget_total, start_date, end_date, status, funder_name, geographic_zone } = form
+      // §3.5 — '' (input vidé) → null pour désactiver le contrôle GPS.
+      const gpsNull = (v) => (v === '' || v === null || v === undefined) ? null : Number(v)
       await apiFetch(`/v1/projects/${editingId.value}`, {
         method: 'PUT',
-        body: { name, description, budget_total, start_date, end_date, status },
+        body: {
+          name, description, budget_total, start_date, end_date, status, funder_name, geographic_zone,
+          reference_lat_min: gpsNull(form.reference_lat_min),
+          reference_lat_max: gpsNull(form.reference_lat_max),
+          reference_lng_min: gpsNull(form.reference_lng_min),
+          reference_lng_max: gpsNull(form.reference_lng_max),
+        },
       })
     } else {
       await apiFetch('/v1/projects', { method: 'POST', body: { ...form } })
@@ -416,12 +573,29 @@ const saveProject = async () => {
 }
 
 const removeProject = async (project) => {
-  if (!confirm(`Es-tu sûr de vouloir supprimer le projet "${project.name}" ? Cette action est irréversible.`)) return
+  const message = `Es-tu sûr de vouloir supprimer le projet "${project.name}" ?`
+    + ' S\'il contient des activités ou dépenses, il sera archivé (restaurable). Sinon, suppression définitive.'
+  if (!confirm(message)) return
   try {
-    await apiFetch(`/v1/projects/${project.id}`, { method: 'DELETE' })
+    const res = await apiFetch(`/v1/projects/${project.id}`, { method: 'DELETE' })
+    // Plan §2.1 — réponse différenciée archivage vs suppression définitive.
+    alert(res?.deleted_permanently
+      ? 'Projet supprimé définitivement.'
+      : 'Projet archivé. Retrouvez-le dans l\'onglet « Archivés » (restauration réservée au super admin).')
     await load()
   } catch (error) {
     alert(error?.data?.message || 'Impossible de supprimer ce projet.')
+  }
+}
+
+const restoreProject = async (project) => {
+  if (!confirm(`Restaurer le projet "${project.name}" ?`)) return
+  try {
+    await apiFetch(`/v1/projects/${project.id}/restore`, { method: 'POST' })
+    alert('Projet restauré.')
+    await load()
+  } catch (error) {
+    alert(error?.data?.message || 'Impossible de restaurer ce projet.')
   }
 }
 

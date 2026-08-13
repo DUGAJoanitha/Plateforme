@@ -3,25 +3,30 @@
 namespace App\Http\Controllers\Api;
 
 use App\Concerns\AuthorizesOrganisation;
+use App\Exceptions\ProjectTypeRequiredException;
+use App\Http\Controllers\Controller;
 use App\Jobs\GenerateBudgetSuggestionsJob;
 use App\Models\BudgetLine;
+use App\Models\BudgetReallocationRequest;
 use App\Models\BudgetSuggestion;
 use App\Models\Expense;
+use App\Models\ExpenseAttachment;
 use App\Models\FinancialAuditLog;
 use App\Models\Project;
 use App\Models\User;
 use App\Services\AIService;
 use App\Services\NotificationService;
+use App\Support\Currencies;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Validation\Rule;
 
-class FinanceController extends \App\Http\Controllers\Controller
+class FinanceController extends Controller
 {
     use AuthorizesOrganisation;
 
-    public function __construct(private readonly NotificationService $notifications)
-    {
-    }
+    public function __construct(private readonly NotificationService $notifications) {}
 
     /**
      * Get all budget lines for a project
@@ -36,7 +41,7 @@ class FinanceController extends \App\Http\Controllers\Controller
         $budgets = $project->budgetLines()
             ->with('expenses')
             ->get()
-            ->map(fn($budget) => [
+            ->map(fn ($budget) => [
                 'id' => $budget->id,
                 'category' => $budget->category,
                 'allocated' => $budget->allocated,
@@ -47,6 +52,8 @@ class FinanceController extends \App\Http\Controllers\Controller
                 'alert_threshold' => $budget->alert_threshold,
                 'should_alert' => $budget->shouldTriggerAlert(),
                 'expenses_count' => $budget->expenses()->count(),
+                // Plan §6.3 — blocage optionnel du dépassement (défaut false).
+                'enforce_hard_cap' => $budget->enforce_hard_cap,
             ]);
 
         return response()->json([
@@ -74,7 +81,11 @@ class FinanceController extends \App\Http\Controllers\Controller
             // No 'required' — the DB column already defaults to 90 (see
             // create_budget_lines_table migration) when this is omitted.
             'alert_threshold' => 'nullable|numeric|between:0,100',
+            // Plan §B.9 — code comptable libre, optionnel.
+            'account_code' => 'nullable|string|max:20',
         ]);
+
+        $validated['enforce_hard_cap'] = $request->boolean('enforce_hard_cap');
 
         $budget = $project->budgetLines()->create($validated)->refresh();
 
@@ -82,6 +93,39 @@ class FinanceController extends \App\Http\Controllers\Controller
             'message' => 'Budget line created',
             'data' => $budget,
         ], 201);
+    }
+
+    /**
+     * PUT /v1/projects/{project}/finance/budgets/{budget}
+     * Plan §6.3 — bascule "enforce_hard_cap" sur une ligne existante : le
+     * gestionnaire active/désactive le blocage des soumissions au-delà de
+     * l'enveloppe allouée. Seul ce booléen est modifiable ici (le reste de
+     * la ligne se gère via une réallocation, pas par édition directe).
+     */
+    public function updateBudget(Request $request, Project $project, BudgetLine $budget): JsonResponse
+    {
+        $this->authorizeProject($project);
+        $this->authorize('create', BudgetLine::class);
+        if ($budget->project_id !== $project->id) {
+            abort(404);
+        }
+
+        $validated = $request->validate([
+            'enforce_hard_cap' => 'required|boolean',
+            // Plan §B.9 — code comptable libre, optionnel, sans rapport
+            // avec le blocage budgétaire mais porté par la même route pour
+            // éviter un endpoint dédié à un seul champ.
+            'account_code' => 'sometimes|nullable|string|max:20',
+        ]);
+
+        $budget->update($validated);
+
+        return response()->json([
+            'message' => $validated['enforce_hard_cap']
+                ? 'Blocage budgétaire activé : les soumissions au-delà de l\'enveloppe seront refusées.'
+                : 'Blocage budgétaire désactivé : les dépassements seront signalés mais non bloqués.',
+            'data' => $budget->fresh(),
+        ]);
     }
 
     /**
@@ -114,7 +158,7 @@ class FinanceController extends \App\Http\Controllers\Controller
 
         try {
             (new GenerateBudgetSuggestionsJob($project->id))->handle($aiService);
-        } catch (\App\Exceptions\ProjectTypeRequiredException $e) {
+        } catch (ProjectTypeRequiredException $e) {
             abort(422, $e->getMessage());
         }
 
@@ -184,13 +228,45 @@ class FinanceController extends \App\Http\Controllers\Controller
     {
         $this->authorizeProject($project);
         $this->authorize('create', Expense::class);
-        if ($budget->project_id !== $project->id) abort(404);
+        if ($budget->project_id !== $project->id) {
+            abort(404);
+        }
 
         $validated = $request->validate([
             'amount' => 'required|numeric|min:0.01',
             'description' => 'required|string',
             'proof_file' => 'nullable|file|mimes:pdf,jpg,png,xlsx',
+            // Plan §6.1 — étape 1 : activité optionnelle, adossée au projet
+            // (jamais requise — les dépenses restent soumissibles sans).
+            'activity_id' => ['nullable', 'integer', Rule::exists('activities', 'id')->where('project_id', $project->id)],
+            // Plan §B.7 — devise de paiement, omise = devise du projet
+            // (comportement historique implicite, inchangé).
+            'currency' => ['nullable', Rule::in(Currencies::CODES)],
+            // Plan §B.8 — journal (caisse/banque) d'où sort l'argent, optionnel.
+            'journal_id' => ['nullable', 'integer', Rule::exists('treasury_journals', 'id')->where('project_id', $project->id)],
         ]);
+
+        // Plan §B.8 — un journal ne mélange jamais les devises : la dépense
+        // doit être dans SA devise pour que son solde reste un simple calcul.
+        if (!empty($validated['journal_id'])) {
+            $journal = \App\Models\TreasuryJournal::find($validated['journal_id']);
+            $expenseCurrency = $validated['currency'] ?? $project->reference_currency;
+            if ($journal->currency !== $expenseCurrency) {
+                abort(422, "Le journal \"{$journal->name}\" est en {$journal->currency}, différent de la devise de cette dépense ({$expenseCurrency}).");
+            }
+        }
+
+        // Plan §B.7 — même devise que le projet (le cas par défaut, 100% de
+        // l'historique) : convertie immédiatement à taux 1, donc identique à
+        // `amount` partout où elle est utilisée (spent, committed, TEF/TEB).
+        // Devise différente : la conversion attend le taux que SEUL le
+        // comptable fixe, à la validation (voir validateExpense()) — elle
+        // ne compte donc pas encore dans les agrégats tant qu'il ne l'a pas
+        // fait.
+        $currency = $validated['currency'] ?? null;
+        $isReferenceCurrency = $currency === null || $currency === $project->reference_currency;
+        $exchangeRate = $isReferenceCurrency ? 1.0 : null;
+        $amountInReferenceCurrency = $isReferenceCurrency ? $validated['amount'] : null;
 
         // A submission that would exceed the line's remaining balance is
         // never blocked outright — the cahier des charges wants the app to
@@ -198,7 +274,21 @@ class FinanceController extends \App\Http\Controllers\Controller
         // from even asking; it's still the accountant's call to accept or
         // reject it (see validateExpense()'s own detection once the amount
         // actually lands in spent).
-        $wouldExceedAllocation = $budget->spent + $validated['amount'] > $budget->allocated;
+        //
+        // Plan §6.3 — UNIQUEMENT si la ligne a enforce_hard_cap=true : la
+        // soumission qui dépasserait l'enveloppe est rejetée (422) au lieu
+        // de juste notifier. Défaut false = comportement notificatif actuel
+        // conservé pour toutes les lignes existantes. Comparaison en devise
+        // de référence uniquement — une dépense en devise étrangère sans
+        // taux confirmé n'est pas comparable, elle est donc exclue de cette
+        // pré-vérification (le comptable la revoit de toute façon à la
+        // validation).
+        $wouldExceedAllocation = $isReferenceCurrency
+            && $budget->spent + $amountInReferenceCurrency > $budget->allocated;
+        if ($wouldExceedAllocation && $budget->enforce_hard_cap) {
+            abort(422, "Cette dépense dépasserait le budget alloué de la ligne \"{$budget->category}\" "
+                ."(solde disponible : {$budget->getBalance()} FCFA). Une réallocation budgétaire est requise.");
+        }
 
         // Handle file upload
         $proofUrl = null;
@@ -214,7 +304,12 @@ class FinanceController extends \App\Http\Controllers\Controller
 
         $expense = $budget->expenses()->create([
             'amount' => $validated['amount'],
+            'currency' => $currency,
+            'exchange_rate' => $exchangeRate,
+            'amount_in_reference_currency' => $amountInReferenceCurrency,
+            'journal_id' => $validated['journal_id'] ?? null,
             'description' => $validated['description'],
+            'activity_id' => $validated['activity_id'] ?? null,
             'proof_url' => $proofUrl,
             'submitted_by' => $request->user()->id,
             'status' => 'pending',
@@ -238,7 +333,7 @@ class FinanceController extends \App\Http\Controllers\Controller
                 'budget_alert',
                 'Dépense notable soumise (pour information)',
                 "Une dépense de {$expense->amount} sur \"{$budget->category}\" ({$project->name}) dépasse le seuil de {$threshold}. "
-                    . 'Ceci est une information : seul le comptable peut la valider ou la rejeter.',
+                    .'Ceci est une information : seul le comptable peut la valider ou la rejeter.',
                 "/finance?project={$project->id}&budget_line={$budget->id}",
                 ['expense_id' => $expense->id, 'project_id' => $project->id]
             );
@@ -251,7 +346,7 @@ class FinanceController extends \App\Http\Controllers\Controller
                 'budget_alert',
                 'Dépassement budgétaire détecté',
                 "La dépense de {$expense->amount} soumise sur \"{$budget->category}\" ({$project->name}) dépasse le solde disponible "
-                    . "({$budget->getBalance()} FCFA) de cette ligne budgétaire — décision du comptable requise.",
+                    ."({$budget->getBalance()} FCFA) de cette ligne budgétaire — décision du comptable requise.",
                 "/finance?project={$project->id}&budget_line={$budget->id}",
                 ['expense_id' => $expense->id, 'project_id' => $project->id]
             );
@@ -271,19 +366,44 @@ class FinanceController extends \App\Http\Controllers\Controller
     public function validateExpense(Request $request, Project $project, Expense $expense): JsonResponse
     {
         $this->authorizeProject($project);
-        if ($expense->budgetLine->project_id !== $project->id) abort(404);
+        if ($expense->budgetLine->project_id !== $project->id) {
+            abort(404);
+        }
         $this->authorize('validate', $expense);
 
         $validated = $request->validate([
             'comment' => 'nullable|string',
+            // Plan §B.7 — SEUL le comptable fixe/ajuste le taux de change,
+            // et seulement ici, au moment de la validation. Requis si la
+            // dépense est dans une devise différente de celle du projet et
+            // n'a pas déjà de taux.
+            'exchange_rate' => 'nullable|numeric|min:0.000001',
         ]);
+
+        if (isset($validated['exchange_rate'])) {
+            $expense->update([
+                'exchange_rate' => $validated['exchange_rate'],
+                'amount_in_reference_currency' => round($expense->amount * $validated['exchange_rate'], 2),
+            ]);
+        } elseif ($expense->needsExchangeRate()) {
+            abort(422, "Cette dépense est en {$expense->currency}, différent de la devise du projet "
+                ."({$expense->budgetLine->project->reference_currency}) — indiquez un taux de change (exchange_rate) pour la valider.");
+        }
 
         $expense->validate($request->user());
         $this->logFinancialAction($expense, 'validated', $request->user(), $validated['comment'] ?? null);
 
-        // Update budget spent amount
+        // Update budget spent amount — toujours en devise de référence
+        // (amount_in_reference_currency), jamais le montant brut dès qu'une
+        // devise étrangère est en jeu. Le fallback sur `amount` ne joue que
+        // pour les dépenses sans devise propre créées avant ce champ (ou
+        // hors du flux submitExpense, ex. en test) : needsExchangeRate()
+        // aurait déjà bloqué plus haut toute dépense réellement en devise
+        // étrangère sans taux. Pour le cas par défaut (référence), les deux
+        // valeurs sont de toute façon identiques : ce calcul reste
+        // strictement inchangé pour tout l'historique existant.
         $budget = $expense->budgetLine;
-        $budget->update(['spent' => $budget->spent + $expense->amount]);
+        $budget->update(['spent' => $budget->spent + ($expense->amount_in_reference_currency ?? $expense->amount)]);
 
         // Two distinct severities were previously collapsed into the same
         // generic wording regardless of whether the line was merely nearing
@@ -324,7 +444,9 @@ class FinanceController extends \App\Http\Controllers\Controller
     public function rejectExpense(Request $request, Project $project, Expense $expense): JsonResponse
     {
         $this->authorizeProject($project);
-        if ($expense->budgetLine->project_id !== $project->id) abort(404);
+        if ($expense->budgetLine->project_id !== $project->id) {
+            abort(404);
+        }
         $this->authorize('reject', $expense);
 
         $validated = $request->validate([
@@ -363,7 +485,9 @@ class FinanceController extends \App\Http\Controllers\Controller
         $query = Expense::whereHas('budgetLine', fn ($q) => $q->where('project_id', $project->id))
             // allocated/spent included so the frontend can flag, live, a
             // pending expense that would exceed the line's current balance.
-            ->with(['budgetLine:id,category,project_id,allocated,spent', 'submitter:id,name', 'validator:id,name']);
+            ->with(['budgetLine:id,category,project_id,allocated,spent', 'submitter:id,name', 'validator:id,name',
+                // Plan §6.1/6.2 — activité associée + nombre de pièces jointes.
+                'activity:id,name,status', 'attachments:id,expense_id']);
 
         // A field agent only ever sees their own submitted expenses — never
         // the full project ledger a coordinator/se_manager/accountant sees.
@@ -403,12 +527,30 @@ class FinanceController extends \App\Http\Controllers\Controller
         $totalAllocated = $budgets->sum('allocated');
         $totalSpent = $budgets->sum('spent');
 
-        $budgetsByCategory = $budgets->groupBy('category')->map(fn($group) => [
-            'category' => $group->first()->category,
-            'allocated' => $group->sum('allocated'),
-            'spent' => $group->sum('spent'),
-            'percentage' => $group->sum('allocated') > 0 ? ($group->sum('spent') / $group->sum('allocated')) * 100 : 0,
-        ]);
+        // Plan §B.4 — "Fonds engagés" (pending, pas encore décaissés), une
+        // seule requête groupée plutôt qu'un N+1 par ligne budgétaire.
+        // Plan §B.7 — amount_in_reference_currency si connu ; sinon amount
+        // brut si la dépense n'a pas de devise propre (déjà en devise de
+        // référence, ou créée avant ce champ) ; NULL (ignoré par SUM) pour
+        // une dépense en devise étrangère sans taux confirmé.
+        $committedByLine = Expense::whereIn('budget_line_id', $budgets->pluck('id'))
+            ->where('status', 'pending')
+            ->selectRaw('budget_line_id, SUM(COALESCE(amount_in_reference_currency, CASE WHEN currency IS NULL THEN amount END)) as total')
+            ->groupBy('budget_line_id')
+            ->pluck('total', 'budget_line_id');
+        $totalCommitted = (float) $committedByLine->sum();
+
+        $budgetsByCategory = $budgets->groupBy('category')->map(function ($group) use ($committedByLine) {
+            $committed = (float) $group->sum(fn ($b) => (float) ($committedByLine[$b->id] ?? 0));
+
+            return [
+                'category' => $group->first()->category,
+                'allocated' => $group->sum('allocated'),
+                'spent' => $group->sum('spent'),
+                'committed' => $committed,
+                'percentage' => $group->sum('allocated') > 0 ? ($group->sum('spent') / $group->sum('allocated')) * 100 : 0,
+            ];
+        });
 
         // Écart budgétaire : % de dépassement du projet dans son ensemble
         // (au-delà de 100% de consommation) — ex. "dépasse son budget de 12%".
@@ -420,7 +562,7 @@ class FinanceController extends \App\Http\Controllers\Controller
         // et traitement (validée ou rejetée), globale et pour les dépenses
         // au-dessus du seuil de validation notable de l'organisation.
         $budgetLineIds = $budgets->pluck('id');
-        $processedExpenses = \App\Models\Expense::whereIn('budget_line_id', $budgetLineIds)
+        $processedExpenses = Expense::whereIn('budget_line_id', $budgetLineIds)
             ->whereNotNull('validated_at')
             ->get(['amount', 'created_at', 'validated_at']);
         $avgValidationDelayHours = $processedExpenses->count()
@@ -436,7 +578,11 @@ class FinanceController extends \App\Http\Controllers\Controller
             'summary' => [
                 'total_budget' => $totalAllocated,
                 'total_spent' => $totalSpent,
+                // Plan §B.4 — "Fonds engagés" / "Fonds décaissés" / solde
+                // réellement disponible (allocated - spent - committed).
+                'total_committed' => $totalCommitted,
                 'remaining' => $totalAllocated - $totalSpent,
+                'remaining_after_commitments' => $totalAllocated - $totalSpent - $totalCommitted,
                 'consumption_percentage' => $totalAllocated > 0 ? ($totalSpent / $totalAllocated) * 100 : 0,
                 'overrun_percentage' => $overrunPercentage,
                 'avg_validation_delay_hours' => $avgValidationDelayHours,
@@ -444,7 +590,78 @@ class FinanceController extends \App\Http\Controllers\Controller
                 'validation_threshold' => $threshold,
             ],
             'by_category' => $budgetsByCategory,
-            'alert_count' => $budgets->filter(fn($b) => $b->shouldTriggerAlert())->count(),
+            'alert_count' => $budgets->filter(fn ($b) => $b->shouldTriggerAlert())->count(),
+        ]);
+    }
+
+    /**
+     * GET /api/v1/projects/{project}/finance/indicators
+     * Plan §B.5 — indicateurs financiers hybrides S&E, croisant avancement
+     * physique et consommation budgétaire. Recalculés à partir des données
+     * déjà existantes (BudgetLine, Expense, Activity) — aucune nouvelle
+     * table, mêmes formules que celles déjà utilisées en interne par
+     * AIService pour la notation de risque, mais enfin exposées comme des
+     * métriques nommées et lisibles par un humain.
+     */
+    public function indicators(Project $project): JsonResponse
+    {
+        $this->authorizeProject($project);
+        $this->authorize('viewSummary', BudgetLine::class);
+
+        $budgets = $project->budgetLines()->get();
+        $allocated = (float) $budgets->sum('allocated');
+        $spent = (float) $budgets->sum('spent');
+        $committed = (float) Expense::whereIn('budget_line_id', $budgets->pluck('id'))
+            ->where('status', 'pending')
+            ->selectRaw('SUM(COALESCE(amount_in_reference_currency, CASE WHEN currency IS NULL THEN amount END)) as total')
+            ->value('total');
+
+        // TEF — Taux d'Exécution Financière : dépenses réellement décaissées
+        // (validées) rapportées au budget total alloué.
+        $tefPercent = $allocated > 0 ? round(($spent / $allocated) * 100, 1) : 0.0;
+
+        // TEB — Taux d'Engagement Budgétaire : part du budget déjà engagée
+        // OU décaissée (jamais double-comptée : 'pending' + 'validated' sont
+        // par construction mutuellement exclusifs sur une même dépense).
+        $tebPercent = $allocated > 0 ? round((($committed + $spent) / $allocated) * 100, 1) : 0.0;
+
+        // Burn rate mensuel + projection d'épuisement, à partir du début du projet.
+        $monthsElapsed = $project->start_date
+            ? max(1, (int) ceil($project->start_date->diffInDays(now()) / 30))
+            : 1;
+        $burnRateMonthly = round($spent / $monthsElapsed, 2);
+        $remaining = $allocated - $spent;
+        $monthsRemaining = $burnRateMonthly > 0 ? round($remaining / $burnRateMonthly, 1) : null;
+
+        // TEP — Taux d'Exécution Physique : activités terminées / total.
+        $totalActivities = $project->activities()->count();
+        $completedActivities = $project->activities()->where('status', 'completed')->count();
+        $tepPercent = $totalActivities > 0 ? round(($completedActivities / $totalActivities) * 100, 1) : 0.0;
+
+        // IPC — Indice de Performance des Coûts : TEP / TEF. ≥1 = le projet
+        // avance au moins aussi vite que l'argent se dépense (vert) ;
+        // 0.8-1 = vigilance (orange) ; <0.8 = alerte critique (rouge).
+        $ipc = $tefPercent > 0 ? round($tepPercent / $tefPercent, 2) : null;
+        $ipcStatus = match (true) {
+            $ipc === null => 'unknown',
+            $ipc >= 1 => 'green',
+            $ipc >= 0.8 => 'orange',
+            default => 'red',
+        };
+
+        return response()->json([
+            'data' => [
+                'tef_percent' => $tefPercent,
+                'teb_percent' => $tebPercent,
+                'burn_rate_monthly' => $burnRateMonthly,
+                'months_elapsed' => $monthsElapsed,
+                'months_remaining_before_exhaustion' => $monthsRemaining,
+                'tep_percent' => $tepPercent,
+                'completed_activities' => $completedActivities,
+                'total_activities' => $totalActivities,
+                'ipc' => $ipc,
+                'ipc_status' => $ipcStatus,
+            ],
         ]);
     }
 
@@ -472,7 +689,8 @@ class FinanceController extends \App\Http\Controllers\Controller
             ->where('status', 'validated')
             ->whereNotNull('validated_at')
             ->where('validated_at', '<', $windowStart)
-            ->sum('amount');
+            ->selectRaw('SUM(COALESCE(amount_in_reference_currency, CASE WHEN currency IS NULL THEN amount END)) as total')
+            ->value('total');
 
         $validatedByMonth = Expense::whereIn('budget_line_id', $budgetLineIds)
             ->where('status', 'validated')
@@ -484,7 +702,8 @@ class FinanceController extends \App\Http\Controllers\Controller
         $months = collect(range(0, 11))->map(fn ($i) => $monthStart->copy()->subMonths(11 - $i)->format('Y-m'));
 
         $series = $months->map(function ($month) use ($validatedByMonth, &$cumulativeSpent, $totalAllocated) {
-            $monthlySpent = round((float) $validatedByMonth->get($month, collect())->sum('amount'), 2);
+            $monthlySpent = round((float) $validatedByMonth->get($month, collect())
+                ->sum(fn (Expense $e) => (float) ($e->amount_in_reference_currency ?? ($e->currency === null ? $e->amount : 0))), 2);
             $cumulativeSpent += $monthlySpent;
 
             return [
@@ -497,5 +716,170 @@ class FinanceController extends \App\Http\Controllers\Controller
         });
 
         return response()->json(['data' => $series->values()]);
+    }
+
+    /**
+     * POST /v1/projects/{project}/finance/expenses/{expense}/attachments
+     * Plan §6.2 — pièces jointes multiples sur une dépense, en complément de
+     * l'upload unique historique (proof_file) qui continue de fonctionner.
+     * Les fichiers sont validés avec les mêmes types que partout ailleurs
+     * dans l'app (ActivityController::storeAttachment). Upload autorisé pour
+     * le soumetteur ou un gestionnaire ; listage pour toute personne ayant
+     * accès au projet (la confidentialité comptable s'applique comme pour
+     * expenses()).
+     */
+    public function storeAttachments(Request $request, Project $project, Expense $expense): JsonResponse
+    {
+        $this->authorizeProject($project);
+        if ($expense->budgetLine->project_id !== $project->id) {
+            abort(404);
+        }
+
+        $user = $request->user();
+        $isManager = in_array($user->role, ['coordinator', 'se_manager', 'super_admin'], true);
+        if ($expense->submitted_by !== $user->id && ! $isManager) {
+            abort(403, 'Seul le soumetteur de la dépense ou un gestionnaire du projet peut y ajouter des pièces jointes.');
+        }
+
+        $maxKb = (int) (config('security.input_validation.max_file_size', 10 * 1024 * 1024) / 1024);
+        $allowedExtensions = implode(',', config('security.input_validation.allowed_file_types', ['pdf', 'jpg', 'jpeg', 'png', 'xlsx', 'xls', 'docx']));
+
+        $validated = $request->validate([
+            'files' => 'required|array|min:1',
+            'files.*' => "file|mimes:{$allowedExtensions}|max:{$maxKb}",
+            'type' => 'nullable|in:facture,recu,ordre_mission,autre',
+        ]);
+
+        $type = $validated['type'] ?? 'autre';
+
+        // Collection::load() n'existe pas sur une base Collection — on crée
+        // d'abord, puis on re-lit via le query builder avec la relation.
+        $ids = collect($validated['files'])->map(function ($file) use ($expense, $user, $type) {
+            return ExpenseAttachment::create([
+                'expense_id' => $expense->id,
+                'file_path' => $file->store('expense-attachments', 'public'),
+                'type' => $type,
+                'original_name' => $file->getClientOriginalName(),
+                'uploaded_by' => $user->id,
+            ])->id;
+        });
+
+        $attachments = ExpenseAttachment::with('uploader:id,name')->whereIn('id', $ids)->get();
+
+        return response()->json([
+            'message' => 'Pièce(s) jointe(s) ajoutée(s)',
+            'data' => $attachments,
+        ], 201);
+    }
+
+    /**
+     * GET /v1/projects/{project}/finance/reallocations
+     * Plan §6.3 — demandes de réallocation budgétaire du projet. Lecture
+     * pour les rôles gestionnaires (coordinator/se_manager/super_admin) —
+     * le comptable et le bailleur restent sur leurs vues existantes.
+     */
+    public function reallocationRequests(Project $project): JsonResponse
+    {
+        $this->authorizeProject($project);
+
+        $requests = BudgetReallocationRequest::whereIn('from_budget_line_id', $project->budgetLines()->pluck('id'))
+            ->with(['fromBudgetLine:id,category', 'toBudgetLine:id,category', 'requester:id,name', 'approver:id,name'])
+            ->latest()
+            ->get();
+
+        return response()->json(['data' => $requests]);
+    }
+
+    /**
+     * POST /v1/projects/{project}/finance/reallocations
+     * Plan §6.3 — demande de réallocation : transférer une partie de
+     * l'enveloppe d'une ligne vers une autre. Additif, ne modifie aucun
+     * BudgetLine tant que la demande n'est pas approuvée.
+     */
+    public function requestReallocation(Request $request, Project $project): JsonResponse
+    {
+        $this->authorizeProject($project);
+        $this->authorize('create', BudgetReallocationRequest::class);
+
+        $validated = $request->validate([
+            'from_budget_line_id' => ['required', 'integer', Rule::exists('budget_lines', 'id')->where('project_id', $project->id)],
+            'to_budget_line_id' => ['required', 'integer', Rule::exists('budget_lines', 'id')->where('project_id', $project->id)],
+            'amount' => 'required|numeric|min:0.01',
+            'reason' => 'nullable|string|max:2000',
+        ]);
+
+        if ($validated['from_budget_line_id'] === $validated['to_budget_line_id']) {
+            abort(422, 'La ligne source et la ligne destination doivent être différentes.');
+        }
+
+        $from = BudgetLine::findOrFail($validated['from_budget_line_id']);
+        if ($validated['amount'] > $from->getBalance()) {
+            abort(422, "Le montant dépasse le solde disponible de la ligne \"{$from->category}\" ({$from->getBalance()} FCFA).");
+        }
+
+        $reallocation = BudgetReallocationRequest::create([
+            ...$validated,
+            'requested_by' => $request->user()->id,
+            'status' => 'pending',
+        ]);
+
+        return response()->json([
+            'message' => 'Demande de réallocation soumise',
+            'data' => $reallocation,
+        ], 201);
+    }
+
+    /**
+     * PUT /v1/projects/{project}/finance/reallocations/{reallocation}
+     * Plan §6.3 — décision (approbation/rejet) sur une demande pending.
+     * À l'approbation : le montant est débité de la ligne source et crédité
+     * sur la ligne destination (allocated), puis la demande est clôturée.
+     */
+    public function decideReallocation(Request $request, Project $project, BudgetReallocationRequest $reallocation): JsonResponse
+    {
+        $this->authorizeProject($project);
+        if (! in_array($reallocation->from_budget_line_id, $project->budgetLines()->pluck('id')->all(), true)) {
+            abort(404);
+        }
+        $this->authorize('decide', $reallocation);
+
+        if ($reallocation->status !== 'pending') {
+            abort(422, 'Cette demande a déjà été traitée.');
+        }
+
+        $validated = $request->validate([
+            'action' => 'required|in:approve,reject',
+        ]);
+
+        if ($validated['action'] === 'reject') {
+            $reallocation->update([
+                'status' => 'rejected',
+                'approved_by' => $request->user()->id,
+                'approved_at' => now(),
+            ]);
+
+            return response()->json(['message' => 'Demande de réallocation rejetée', 'data' => $reallocation]);
+        }
+
+        // Approbation : double écriture atomique sur les deux lignes.
+        DB::transaction(function () use ($reallocation, $request) {
+            $from = $reallocation->fromBudgetLine;
+            $to = $reallocation->toBudgetLine;
+
+            if ($from->allocated < $reallocation->amount) {
+                abort(422, 'Le solde de la ligne source est insuffisant au moment de la validation.');
+            }
+
+            $from->update(['allocated' => $from->allocated - $reallocation->amount]);
+            $to->update(['allocated' => $to->allocated + $reallocation->amount]);
+
+            $reallocation->update([
+                'status' => 'approved',
+                'approved_by' => $request->user()->id,
+                'approved_at' => now(),
+            ]);
+        });
+
+        return response()->json(['message' => 'Réallocation budgétaire approuvée', 'data' => $reallocation]);
     }
 }

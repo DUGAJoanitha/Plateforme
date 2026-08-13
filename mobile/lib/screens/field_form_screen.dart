@@ -1,5 +1,6 @@
 import 'dart:io';
 
+import 'package:file_picker/file_picker.dart';
 import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
 import 'package:geolocator/geolocator.dart';
@@ -38,6 +39,7 @@ class _FieldFormScreenState extends State<FieldFormScreen> {
   late final List<Map<String, dynamic>> _fields;
   final Map<String, dynamic> _answers = {};
   final List<String> _photoPaths = [];
+  final List<String> _documentPaths = [];
   final _picker = ImagePicker();
   final _signatureController = SignatureController(penStrokeWidth: 3, penColor: Colors.black, exportBackgroundColor: Colors.white);
 
@@ -131,6 +133,30 @@ class _FieldFormScreenState extends State<FieldFormScreen> {
     }
   }
 
+  /// Plan §8.1 — joindre un document (PDF) en plus des photos, sans modifier
+  /// le flux photo existant. Le chemin est envoyé via le champ multipart
+  /// photos[] (le backend accepte désormais pdf aux côtés des images).
+  Future<void> _addDocument() async {
+    try {
+      final result = await FilePicker.pickFiles(
+        type: FileType.custom,
+        allowedExtensions: ['pdf'],
+        allowMultiple: true,
+      );
+      if (result != null) {
+        setState(() {
+          for (final file in result.files) {
+            if (file.path != null) _documentPaths.add(file.path!);
+          }
+        });
+      }
+    } catch (_) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text("Impossible de joindre le document.")));
+      }
+    }
+  }
+
   Future<void> _submit() async {
     if (_submitting) return;
 
@@ -170,6 +196,7 @@ class _FieldFormScreenState extends State<FieldFormScreen> {
         gpsLng: _gpsLng,
         capturedAt: capturedAt,
         photoPaths: _photoPaths,
+        documentPaths: _documentPaths,
         signaturePath: signaturePath,
       );
       if (!mounted) return;
@@ -188,6 +215,7 @@ class _FieldFormScreenState extends State<FieldFormScreen> {
         gpsLat: _gpsLat,
         gpsLng: _gpsLng,
         photoPaths: _photoPaths,
+        documentPaths: _documentPaths,
         signaturePath: signaturePath,
         formName: widget.form['name'] as String? ?? '',
         createdAt: capturedAt,
@@ -347,6 +375,46 @@ class _FieldFormScreenState extends State<FieldFormScreen> {
               ),
             ),
           ],
+        ),
+        // Plan §8.1 — documents (PDF) en complément des photos.
+        if (_documentPaths.isNotEmpty) ...[
+          const SizedBox(height: 12),
+          for (final path in _documentPaths)
+            Container(
+              margin: const EdgeInsets.only(bottom: 6),
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+              decoration: BoxDecoration(
+                color: AppColors.background,
+                borderRadius: BorderRadius.circular(10),
+                border: Border.all(color: AppColors.outline),
+              ),
+              child: Row(
+                children: [
+                  const Icon(Icons.picture_as_pdf_outlined, size: 18, color: AppColors.brandTeal),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      path.replaceAll('\\', '/').split('/').last,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(fontSize: 12, color: AppColors.textPrimary),
+                    ),
+                  ),
+                  GestureDetector(
+                    onTap: () => setState(() => _documentPaths.remove(path)),
+                    child: const Icon(Icons.close, size: 16, color: AppColors.textSecondary),
+                  ),
+                ],
+              ),
+            ),
+        ],
+        const SizedBox(height: 8),
+        Align(
+          alignment: Alignment.centerLeft,
+          child: OutlinedButton.icon(
+            onPressed: _addDocument,
+            icon: const Icon(Icons.attach_file_outlined, size: 18),
+            label: const Text('Joindre un document (PDF)'),
+          ),
         ),
       ],
     );

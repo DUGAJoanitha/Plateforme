@@ -56,6 +56,7 @@ class QueueSyncEngine {
           gpsLat: item.gpsLat,
           gpsLng: item.gpsLng,
           photoPaths: item.photoPaths,
+          documentPaths: item.documentPaths,
           signaturePath: item.signaturePath,
         );
         await FieldQueueService.instance.remove(item.localId);

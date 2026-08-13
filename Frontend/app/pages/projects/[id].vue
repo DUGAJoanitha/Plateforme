@@ -8,9 +8,14 @@
         <div>
           <NuxtLink to="/projects" class="text-xs font-semibold" style="color:#16215a">← Tous les projets</NuxtLink>
           <h1 class="page-title mt-1">{{ project.name }}</h1>
-          <p class="page-subtitle">{{ project.description }}</p>
+          <p class="page-subtitle">{{ plainText(project.description) }}</p>
+          <!-- Plan §1.5 — bailleur & zone géographique. -->
+          <p v-if="project.funder_name || project.geographic_zone" class="text-xs mt-1 font-medium" style="color:#16215a">
+            {{ [project.funder_name ? `Bailleur : ${project.funder_name}` : '', project.geographic_zone ? `Zone : ${project.geographic_zone}` : ''].filter(Boolean).join(' · ') }}
+          </p>
           <div class="flex items-center gap-2 mt-2">
-            <span class="badge text-xs" :class="projectStatusBadge(project.status)">{{ projectStatusLabel(project.status) }}</span>
+            <span v-if="project.archived_at" class="badge badge-neutral text-xs">Archivé</span>
+            <span v-else class="badge text-xs" :class="projectStatusBadge(project.status)">{{ projectStatusLabel(project.status) }}</span>
             <span v-if="project.project_type" class="badge badge-brand text-xs">{{ project.project_type_label }}</span>
             <button v-if="isManager" class="text-xs font-semibold hover:underline" style="color:#16215a" @click="typeSelectorOpen = !typeSelectorOpen">
               {{ project.project_type ? 'Changer le type' : 'Définir un type de projet' }}
@@ -40,12 +45,39 @@
               </div>
             </Transition>
           </div>
-          <NuxtLink v-if="canEditProject" :to="`/projects?edit=${project.id}`" class="btn-secondary">Modifier</NuxtLink>
-          <button v-if="canDeleteProject" class="btn-secondary" style="color:#ba1a1a" @click="removeProject">Supprimer</button>
+          <NuxtLink v-if="canEditProject && !project.archived_at" :to="`/projects?edit=${project.id}`" class="btn-secondary">Modifier</NuxtLink>
+          <button v-if="canDeleteProject && !project.archived_at" class="btn-secondary" style="color:#ba1a1a" @click="removeProject">Supprimer</button>
+          <button v-if="canRestoreProject && project.archived_at" class="btn-primary" @click="restoreProject">Restaurer</button>
           <AIAssistantButton context-type="project" :context-id="project.id" label="Analyser avec l'IA" />
         </div>
       </div>
       <p v-if="reportError" class="text-xs font-medium" style="color:#ba1a1a">{{ reportError }}</p>
+
+      <!-- Plan §1.5 — bloc "Informations administratives" : budget, dates,
+           statut, type. Les champs étaient déjà en base mais jamais affichés
+           sur la fiche (seulement sur les cartes de la liste). -->
+      <div class="card grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-4">
+        <div>
+          <p class="text-[10px] font-semibold uppercase tracking-wide mb-1" style="color:#8a9099">Budget total</p>
+          <p class="font-mono-label text-sm font-bold tabular-nums" style="color:#16215a">{{ formatProjectBudget(project.budget_total) }}</p>
+        </div>
+        <div>
+          <p class="text-[10px] font-semibold uppercase tracking-wide mb-1" style="color:#8a9099">Début</p>
+          <p class="text-sm font-semibold" style="color:#16215a">{{ formatProjectDate(project.start_date) }}</p>
+        </div>
+        <div>
+          <p class="text-[10px] font-semibold uppercase tracking-wide mb-1" style="color:#8a9099">Fin</p>
+          <p class="text-sm font-semibold" style="color:#16215a">{{ formatProjectDate(project.end_date) }}</p>
+        </div>
+        <div>
+          <p class="text-[10px] font-semibold uppercase tracking-wide mb-1" style="color:#8a9099">Statut</p>
+          <p class="text-sm font-semibold" style="color:#16215a">{{ projectStatusLabel(project.status) }}</p>
+        </div>
+        <div>
+          <p class="text-[10px] font-semibold uppercase tracking-wide mb-1" style="color:#8a9099">Type</p>
+          <p class="text-sm font-semibold" style="color:#16215a">{{ project.project_type_label || '—' }}</p>
+        </div>
+      </div>
 
       <!-- Sélecteur de type de projet (Partie E.5) — même catalogue que l'écran
            de création, pour les projets legacy sans type ou pour en changer. -->
@@ -187,7 +219,8 @@
             </div>
             <div class="md:col-span-2">
               <label class="block text-xs font-semibold text-on-surface mb-1.5">Description</label>
-              <textarea v-model="goalForm.description" class="input-field" rows="2"></textarea>
+              <!-- Plan §3.6 — éditeur de texte enrichi (remplace le textarea). -->
+              <RichTextEditor v-model="goalForm.description" />
             </div>
             <div>
               <label class="block text-xs font-semibold text-on-surface mb-1.5">Groupe</label>
@@ -197,15 +230,34 @@
               </select>
             </div>
             <div>
-              <label class="block text-xs font-semibold text-on-surface mb-1.5">Responsable</label>
-              <select v-model="goalForm.owner_id" class="input-field">
-                <option :value="null">Non assigné</option>
-                <option v-for="u in orgUsers" :key="u.id" :value="u.id">{{ u.name }}</option>
-              </select>
+              <!-- Plan §3.2 — recherche du responsable (mono-sélection avec recherche). -->
+              <UserMultiSelect
+                label="Responsable"
+                single
+                :users="orgUsers"
+                :model-value="goalForm.owner_id"
+                placeholder="Rechercher un responsable..."
+                @update:model-value="goalForm.owner_id = $event"
+              />
             </div>
             <div>
               <label class="block text-xs font-semibold text-on-surface mb-1.5">Échéance</label>
               <input v-model="goalForm.due_date" type="date" class="input-field" :min="editingGoalId ? undefined : todayInput" />
+            </div>
+            <div>
+              <!-- Plan §E — chaîne de résultats à 3 niveaux. Seul "Résultat
+                   Attendu" peut recevoir des activités. -->
+              <label class="block text-xs font-semibold text-on-surface mb-1.5">Niveau</label>
+              <select v-model="goalForm.level" class="input-field">
+                <option v-for="opt in goalLevelOptions" :key="opt.value" :value="opt.value">{{ opt.label }}</option>
+              </select>
+            </div>
+            <div>
+              <label class="block text-xs font-semibold text-on-surface mb-1.5">Objectif parent</label>
+              <select v-model="goalForm.parent_goal_id" class="input-field">
+                <option :value="null">Aucun</option>
+                <option v-for="g in parentGoalOptions" :key="g.id" :value="g.id">{{ g.title }}</option>
+              </select>
             </div>
           </div>
           <p v-if="goalFormError" class="text-xs font-medium" style="color:#ba1a1a">{{ goalFormError }}</p>
@@ -248,7 +300,10 @@
           >
             <div class="flex items-center justify-between flex-wrap gap-2">
               <div>
-                <h3 class="text-sm font-bold text-on-surface">{{ goal.title || goal.name }}</h3>
+                <h3 class="text-sm font-bold text-on-surface">
+                  {{ goal.title || goal.name }}
+                  <span class="badge badge-neutral text-[9px] align-middle ml-1">{{ goalLevelLabel(goal.level) }}</span>
+                </h3>
                 <p class="text-xs" style="color:#8a9099">{{ goal.computed_status }} · {{ Math.round(goal.progress_percent) }}%</p>
               </div>
               <div class="flex items-center gap-3">
@@ -404,14 +459,20 @@
             </div>
             <div v-if="editingActivityId" class="md:col-span-2">
               <label class="block text-xs font-semibold text-on-surface mb-1.5">Description</label>
-              <textarea v-model="activityForm.description" class="input-field" rows="2"></textarea>
+              <!-- Plan §3.6 — éditeur de texte enrichi (remplace le textarea). -->
+              <RichTextEditor v-model="activityForm.description" />
             </div>
             <div v-if="!editingActivityId" class="md:col-span-2">
-              <label class="block text-xs font-semibold text-on-surface mb-1.5">Objectif (obligatoire)</label>
-              <select v-model="activityForm.goal_id" class="input-field" :disabled="!goals.length">
+              <label class="block text-xs font-semibold text-on-surface mb-1.5">Objectif — Résultat Attendu (obligatoire)</label>
+              <!-- Plan §E — seuls les objectifs de niveau "Résultat Attendu"
+                   peuvent recevoir une activité (contrainte API §E). -->
+              <select v-model="activityForm.goal_id" class="input-field" :disabled="!resultLevelGoals.length">
                 <option value="" disabled>Choisir un objectif...</option>
-                <option v-for="goal in goals" :key="goal.id" :value="goal.id">{{ goal.title }}</option>
+                <option v-for="goal in resultLevelGoals" :key="goal.id" :value="goal.id">{{ goal.title }}</option>
               </select>
+              <p v-if="goals.length && !resultLevelGoals.length" class="text-xs mt-1" style="color:#8a9099">
+                Aucun objectif de niveau "Résultat Attendu" — créez-en un, ou laissez le niveau par défaut lors de la création d'un objectif.
+              </p>
             </div>
             <div v-if="!editingActivityId">
               <label class="block text-xs font-semibold text-on-surface mb-1.5">Début</label>
@@ -433,14 +494,50 @@
                 <option value="pending">En attente</option>
                 <option value="in_progress">En cours</option>
                 <option value="blocked">Bloquée</option>
+                <option value="awaiting_validation">En attente de validation</option>
                 <option value="completed">Terminée</option>
                 <option value="cancelled">Annulée</option>
               </select>
             </div>
+            <div>
+              <!-- Plan §F — budget prévu de l'activité, distinct des dépenses
+                   réelles (rattachées via Finance). -->
+              <label class="block text-xs font-semibold text-on-surface mb-1.5">Budget prévu (optionnel)</label>
+              <select v-model="activityForm.budget_line_id" class="input-field">
+                <option value="">Aucun</option>
+                <option v-for="b in budgetLines" :key="b.id" :value="b.id">{{ b.category }}</option>
+              </select>
+            </div>
+            <div>
+              <label class="block text-xs font-semibold text-on-surface mb-1.5">Indicateur lié (optionnel)</label>
+              <select v-model="activityForm.kpi_id" class="input-field">
+                <option value="">Aucun</option>
+                <option v-for="k in projectKpis" :key="k.id" :value="k.id">{{ k.name }}</option>
+              </select>
+            </div>
+            <div v-if="!editingActivityId" class="md:col-span-2">
+              <label class="block text-xs font-semibold text-on-surface mb-1.5">Collaborateurs (optionnel)</label>
+              <div class="flex flex-wrap gap-1.5">
+                <label
+                  v-for="m in project.members || []"
+                  :key="m.id"
+                  class="text-[10px] px-2 py-1 rounded-full cursor-pointer"
+                  :style="activityForm.assignee_ids.includes(m.id)
+                    ? 'background:rgba(136,69,49,0.12);color:#16215a;border:1px solid rgba(136,69,49,0.4);font-weight:600'
+                    : 'background:#fff;color:#8a9099;border:1px solid #e7e8ea'"
+                  @click="activityForm.assignee_ids = activityForm.assignee_ids.includes(m.id)
+                    ? activityForm.assignee_ids.filter((id) => id !== m.id)
+                    : [...activityForm.assignee_ids, m.id]"
+                >
+                  {{ m.name }}
+                </label>
+                <p v-if="!(project.members || []).length" class="text-[10px]" style="color:#8a9099">Aucun membre dans l'équipe.</p>
+              </div>
+            </div>
           </div>
           <p v-if="activityFormError" class="text-xs font-medium" style="color:#ba1a1a">{{ activityFormError }}</p>
           <div class="flex gap-2">
-            <button class="btn-primary" :disabled="savingActivity || (!editingActivityId && !goals.length)" @click="saveActivity">
+            <button class="btn-primary" :disabled="savingActivity || (!editingActivityId && !resultLevelGoals.length)" @click="saveActivity">
               {{ savingActivity ? 'Enregistrement...' : (editingActivityId ? 'Enregistrer' : 'Créer') }}
             </button>
             <button class="btn-secondary" @click="activityFormOpen = false">Annuler</button>
@@ -465,14 +562,16 @@
               <button
                 type="button"
                 class="flex-shrink-0"
-                :disabled="!canEditProgress(activity)"
-                :title="activity.status === 'completed' ? 'Marquer à faire' : 'Marquer réalisé'"
+                :disabled="!canEditProgress(activity) || activity.status === 'awaiting_validation'"
+                :title="activity.status === 'awaiting_validation'
+                  ? 'Soumission terrain en attente de validation S&E — voir Collecte terrain'
+                  : (activity.status === 'completed' ? 'Marquer à faire' : 'Marquer réalisé')"
                 @click="toggleCompletion(activity)"
               >
                 <LucideIcon
-                  :name="activity.status === 'completed' ? 'CheckCircle' : 'Circle'"
+                  :name="activity.status === 'completed' ? 'CheckCircle' : (activity.status === 'awaiting_validation' ? 'Clock' : 'Circle')"
                   class="w-4 h-4"
-                  :style="activity.status === 'completed' ? 'color:#2e7d32' : 'color:#8a9099'"
+                  :style="activity.status === 'completed' ? 'color:#2e7d32' : (activity.status === 'awaiting_validation' ? 'color:#c98a2c' : 'color:#8a9099')"
                 />
               </button>
               <div class="progress-track flex-1 h-1.5">
@@ -530,6 +629,7 @@
                 <option value="pending">En attente</option>
                 <option value="in_progress">En cours</option>
                 <option value="blocked">Bloquée</option>
+                <option value="awaiting_validation">En attente de validation</option>
                 <option value="completed">Terminée</option>
                 <option value="cancelled">Annulée</option>
               </select>
@@ -639,15 +739,156 @@
         </div>
       </div>
 
+      <!-- Cadre logique / Cadre de résultats (§5.2) : composition des niveaux
+           de la chaîne de résultats (hiérarchie §5.1) avec les KPI existants. -->
+      <div v-if="activeSection === 'logframe'" class="card">
+        <div class="flex items-center justify-between mb-4 flex-wrap gap-2">
+          <h2 class="font-display font-semibold text-sm text-on-surface">Cadre logique</h2>
+          <button v-if="isManager" class="btn-secondary" style="padding:6px 14px;font-size:12px" @click="openLogframeEntry()">
+            + Ajouter une entrée
+          </button>
+        </div>
+
+        <p v-if="logframeLoading" class="text-xs" style="color:#8a9099">Chargement...</p>
+        <p v-else-if="!logframeEntries.length" class="text-xs" style="color:#8a9099">
+          Aucune entrée. Composez la chaîne de résultats en reliant vos objectifs (hiérarchie Objectif Global → Spécifique) et vos indicateurs KPI existants.
+        </p>
+        <div v-else class="space-y-5">
+          <div v-for="group in logframeGroups" :key="group.level" class="space-y-2">
+            <p class="text-[10px] font-semibold uppercase tracking-wide mb-1" style="color:#8a9099">
+              {{ logframeLevelLabel(group.level) }}
+            </p>
+            <div v-for="entry in group.entries" :key="entry.id" class="p-3 rounded-xl" style="background:#ffffff;border:1px solid #e7e8ea">
+              <div class="flex items-center justify-between gap-2 flex-wrap">
+                <div class="min-w-0 flex-1">
+                  <p class="text-sm font-semibold" style="color:#16215a">
+                    {{ entry.goal ? entry.goal.title : entry.kpi ? entry.kpi.name : 'Entrée sans libellé' }}
+                  </p>
+                  <p class="text-xs mt-0.5" style="color:#8a9099">
+                    <template v-if="entry.goal">Objectif relié</template>
+                    <template v-if="entry.kpi">
+                      <span v-if="entry.goal"> · </span>
+                      Indicateur : {{ entry.kpi.name }} ({{ formatLogframeNumber(entry.kpi.current_value) }} / {{ formatLogframeNumber(entry.kpi.target_value) }} {{ entry.kpi.unit }})
+                    </template>
+                    <template v-if="!entry.goal && !entry.kpi">Aucun objectif ni indicateur relié</template>
+                  </p>
+                  <p v-if="entry.means_of_verification" class="text-xs mt-1" style="color:#4a8fa8">Moyen de vérification : {{ entry.means_of_verification }}</p>
+                  <p v-if="entry.assumptions" class="text-xs mt-0.5" style="color:#8a9099">Hypothèses : {{ entry.assumptions }}</p>
+                </div>
+                <div v-if="isManager" class="flex items-center gap-3 flex-shrink-0">
+                  <button class="text-xs font-semibold hover:underline" style="color:#16215a" @click="openLogframeEntry(entry)">Modifier</button>
+                  <button class="text-xs font-semibold hover:underline" style="color:#ba1a1a" @click="removeLogframeEntry(entry)">Supprimer</button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
       <div v-if="activeSection === 'calendar'" class="card">
         <h2 class="font-display font-semibold text-sm text-on-surface mb-4">Calendrier des activités</h2>
         <MonthCalendar :items="calendarItems" />
-      </div>
-
-      <!-- Discussion du projet (portée depuis activities.vue) -->
+      </div>      <!-- Discussion du projet (portée depuis activities.vue) -->
       <div v-if="activeSection === 'discussion'" id="comments" class="card">
         <h2 class="font-display font-semibold text-sm text-on-surface mb-4">Discussion</h2>
         <CommentsPanel :endpoint="`/v1/projects/${project.id}/comments`" />
+      </div>
+
+      <!-- Cadre logique — modal d'ajout/édition (§5.2) -->
+      <div v-if="logframeModalOpen" class="quick-modal-backdrop" @click="logframeModalOpen = false">
+        <div class="quick-modal card" @click.stop>
+          <h3 class="font-display font-semibold text-sm mb-4" style="color:#16215a">
+            {{ logframeEditing ? 'Modifier l\'entrée' : 'Ajouter une entrée au cadre logique' }}
+          </h3>
+
+          <div class="space-y-3">
+            <div>
+              <label class="block text-xs font-semibold text-on-surface mb-1.5">Niveau</label>
+              <select v-model="logframeForm.level" class="input-field">
+                <option v-for="lvl in logframeLevels" :key="lvl" :value="lvl">{{ logframeLevelLabel(lvl) }}</option>
+              </select>
+            </div>
+            <div>
+              <label class="block text-xs font-semibold text-on-surface mb-1.5">Objectif relié (optionnel)</label>
+              <select v-model="logframeForm.goal_id" class="input-field">
+                <option value="">— Aucun objectif —</option>
+                <option v-for="g in logframeGoalsByLevel" :key="g.id" :value="g.id">
+                  {{ goalLevelPrefix(g) }}{{ g.title }}
+                </option>
+              </select>
+            </div>
+            <div>
+              <div class="flex items-center justify-between mb-1.5">
+                <label class="block text-xs font-semibold text-on-surface">Indicateur KPI relié (optionnel)</label>
+                <button v-if="isManager" class="text-xs font-semibold" style="color:#4a8fa8" @click="openCreateKpiFromLogframe">+ Nouveau KPI</button>
+              </div>
+              <select v-model="logframeForm.kpi_id" class="input-field">
+                <option value="">— Aucun indicateur —</option>
+                <option v-for="k in projectKpis" :key="k.id" :value="k.id">{{ k.name }}</option>
+              </select>
+            </div>
+            <div>
+              <label class="block text-xs font-semibold text-on-surface mb-1.5">Moyens de vérification</label>
+              <textarea v-model="logframeForm.means_of_verification" class="input-field" rows="2" placeholder="Rapports, enquêtes, collecte terrain…"></textarea>
+            </div>
+            <div>
+              <label class="block text-xs font-semibold text-on-surface mb-1.5">Hypothèses</label>
+              <textarea v-model="logframeForm.assumptions" class="input-field" rows="2" placeholder="Conditions préalables pour que la chaîne tienne…"></textarea>
+            </div>
+
+            <p v-if="logframeError" class="text-xs font-medium" style="color:#ba1a1a">{{ logframeError }}</p>
+            <div class="flex gap-2 mt-2">
+              <button class="btn-primary" :disabled="savingLogframe" @click="saveLogframeEntry">
+                {{ savingLogframe ? 'Enregistrement...' : 'Enregistrer' }}
+              </button>
+              <button class="btn-secondary" @click="logframeModalOpen = false">Annuler</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Mini-modal "Nouveau KPI", ouverte depuis le cadre logique (§5.2) —
+           mêmes champs que la page /kpis, pour ne pas quitter la composition
+           de la chaîne de résultats en cours. -->
+      <div v-if="createKpiOpen" class="quick-modal-backdrop" @click="createKpiOpen = false">
+        <div class="quick-modal card" @click.stop>
+          <h3 class="font-display font-semibold text-sm mb-4" style="color:#16215a">Nouveau KPI</h3>
+
+          <div class="space-y-3">
+            <div>
+              <label class="block text-xs font-semibold text-on-surface mb-1.5">Nom</label>
+              <input v-model="createKpiForm.name" class="input-field" placeholder="ex: Points d'eau réhabilités" />
+            </div>
+            <div class="flex gap-3">
+              <div class="flex-1">
+                <label class="block text-xs font-semibold text-on-surface mb-1.5">Valeur cible</label>
+                <input v-model.number="createKpiForm.target_value" type="number" min="0" class="input-field" />
+              </div>
+              <div class="flex-1">
+                <label class="block text-xs font-semibold text-on-surface mb-1.5">Unité</label>
+                <input v-model="createKpiForm.unit" class="input-field" placeholder="ex: points d'eau" />
+              </div>
+            </div>
+            <div>
+              <label class="block text-xs font-semibold text-on-surface mb-1.5">Fréquence de suivi</label>
+              <select v-model="createKpiForm.frequency" class="input-field">
+                <option value="daily">Quotidienne</option>
+                <option value="weekly">Hebdomadaire</option>
+                <option value="monthly">Mensuelle</option>
+                <option value="quarterly">Trimestrielle</option>
+                <option value="yearly">Annuelle</option>
+              </select>
+            </div>
+
+            <p v-if="createKpiError" class="text-xs font-medium" style="color:#ba1a1a">{{ createKpiError }}</p>
+            <div class="flex gap-2 mt-2">
+              <button class="btn-primary" :disabled="savingKpi" @click="saveCreateKpiFromLogframe">
+                {{ savingKpi ? 'Création...' : 'Créer et relier' }}
+              </button>
+              <button class="btn-secondary" @click="createKpiOpen = false">Annuler</button>
+            </div>
+          </div>
+        </div>
       </div>
     </template>
   </div>
@@ -699,18 +940,26 @@ const goals = ref([])
 const loading = ref(true)
 const loadingGoals = ref(true)
 
+// Plan §E — une Activité ne peut se rattacher qu'à un objectif de niveau
+// "Résultat Attendu" (result) : le sélecteur de création ne propose que
+// ceux-là. goal.level est absent (undefined) sur les objectifs créés avant
+// ce champ, tous fonctionnellement des 'result' (voir la migration
+// backend) — donc traités comme tels ici aussi, par cohérence.
+const resultLevelGoals = computed(() => goals.value.filter((g) => !g.level || g.level === 'result'))
+
 // Local, per-activity assignee_ids cache (the goals endpoint doesn't return
 // assignees — fetched lazily the first time the manager view needs them).
 const assigneeIdsByActivity = ref({})
 
 // ── Sous-onglets de la page projet ───────────────────────────────────────
-const projectTabs = [
-  { key: 'team', label: 'Équipe' },
-  { key: 'objectives', label: 'Objectifs' },
-  { key: 'activities', label: 'Activités' },
-  { key: 'calendar', label: 'Calendrier' },
-  { key: 'discussion', label: 'Discussion' },
-]
+  const projectTabs = [
+    { key: 'team', label: 'Équipe' },
+    { key: 'objectives', label: 'Objectifs' },
+    { key: 'activities', label: 'Activités' },
+    { key: 'logframe', label: 'Cadre logique' },
+    { key: 'calendar', label: 'Calendrier' },
+    { key: 'discussion', label: 'Discussion' },
+  ]
 const activeSection = ref('objectives')
 
 // ── KPI Activités & Délais (onglet Activités) ────────────────────────────
@@ -757,6 +1006,7 @@ const activityStatusFilters = [
   { key: 'pending', label: 'En attente' },
   { key: 'in_progress', label: 'En cours' },
   { key: 'blocked', label: 'Bloquée' },
+  { key: 'awaiting_validation', label: 'En attente de validation' },
   { key: 'completed', label: 'Terminée' },
   { key: 'cancelled', label: 'Annulée' },
 ]
@@ -771,6 +1021,8 @@ const isManager = computed(() => ['coordinator', 'se_manager', 'super_admin'].in
 // delete: coordinator/super_admin — se_manager can edit but not delete).
 const canEditProject = computed(() => ['coordinator', 'se_manager', 'super_admin'].includes(currentUser.value?.role))
 const canDeleteProject = computed(() => ['coordinator', 'super_admin'].includes(currentUser.value?.role))
+// Plan §2.1 — restauration réservée au super_admin (ProjectPolicy::restore).
+const canRestoreProject = computed(() => currentUser.value?.role === 'super_admin')
 
 // ── Équipe du projet (Partie B) ──────────────────────────────────────────
 const orgUsers = ref([])
@@ -873,6 +1125,10 @@ const statusMap = {
   pending: { label: 'À faire', badge: 'badge-neutral' },
   in_progress: { label: 'En cours', badge: 'badge-brand' },
   blocked: { label: 'Bloquée', badge: 'badge-error' },
+  // Plan §G — soumission terrain en attente de validation S&E ; la clôture
+  // (toggle/complete) est refusée par l'API tant que ce statut est actif,
+  // voir field/review.vue pour l'écran de validation.
+  awaiting_validation: { label: 'En attente de validation', badge: 'badge-warning' },
   completed: { label: 'Terminée', badge: 'badge-success' },
   cancelled: { label: 'Annulée', badge: 'badge-warning' },
 }
@@ -880,13 +1136,27 @@ const statusLabel = (s) => statusMap[s]?.label || s
 const statusBadge = (s) => statusMap[s]?.badge || 'badge-neutral'
 const formatDate = (v) => v ? new Date(v).toLocaleDateString('fr-FR', { day: 'numeric', month: 'short' }) : '—'
 
+// Plan §3.6 — la description peut contenir du HTML (éditeur enrichi) ;
+// l'affichage en lecture le réduit à du texte pur (jamais de v-html brut).
+const plainText = (value) => {
+  if (!value) return ''
+  if (typeof document === 'undefined') return value.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim()
+  const el = document.createElement('div')
+  el.innerHTML = value
+  return el.textContent || ''
+}
+
+// Plan §1.5 — formats du bloc "Informations administratives" (budget + dates).
+const formatProjectBudget = (value) => value ? `${(value / 1000000).toFixed(1)}M FCFA` : '—'
+const formatProjectDate = (value) => value ? new Date(value).toLocaleDateString('fr-FR', { day: 'numeric', month: 'short', year: 'numeric' }) : '—'
+
 const canEditProgress = (activity) => {
   if (isManager.value) return true
   if (activity.responsible?.id === currentUser.value?.id) return true
   return (assigneeIdsByActivity.value[activity.id] || []).includes(currentUser.value?.id)
 }
 
-const isLate = (act) => act.is_blocked || act.status === 'blocked' || (act.status !== 'completed' && act.end_date && new Date(act.end_date) < new Date())
+const isLate = (act) => act.is_blocked || act.status === 'blocked' || (!['completed', 'awaiting_validation'].includes(act.status) && act.end_date && new Date(act.end_date) < new Date())
 
 // ── Groupes d'objectifs (portés depuis goals.vue) ────────────────────────
 const goalGroups = ref([])
@@ -916,7 +1186,18 @@ const goalFormOpen = ref(false)
 const editingGoalId = ref(null)
 const savingGoal = ref(false)
 const goalFormError = ref('')
-const goalForm = reactive({ title: '', description: '', goal_group_id: null, owner_id: null, due_date: '' })
+// Plan §E — chaîne de résultats à 3 niveaux : le défaut 'result' préserve
+// le comportement historique (un objectif créé sans précision porte des
+// activités, comme avant l'existence de ce champ).
+const goalForm = reactive({ title: '', description: '', goal_group_id: null, owner_id: null, due_date: '', level: 'result', parent_goal_id: null })
+
+const goalLevelOptions = [
+  { value: 'global', label: 'Objectif Général (Impact)' },
+  { value: 'specific', label: 'Objectif Spécifique (Outcome)' },
+  { value: 'result', label: 'Résultat Attendu (porte des activités)' },
+]
+const goalLevelShortLabels = { global: 'Impact', specific: 'Outcome', result: 'Résultat attendu' }
+const goalLevelLabel = (level) => goalLevelShortLabels[level] || goalLevelShortLabels.result
 
 const openCreateGoal = () => {
   editingGoalId.value = null
@@ -925,6 +1206,8 @@ const openCreateGoal = () => {
   goalForm.goal_group_id = null
   goalForm.owner_id = null
   goalForm.due_date = ''
+  goalForm.level = 'result'
+  goalForm.parent_goal_id = null
   goalFormError.value = ''
   goalFormOpen.value = true
 }
@@ -936,9 +1219,15 @@ const openEditGoal = (goal) => {
   goalForm.goal_group_id = goal.goal_group_id
   goalForm.owner_id = goal.owner_id
   goalForm.due_date = toDateInput(goal.due_date)
+  goalForm.level = goal.level || 'result'
+  goalForm.parent_goal_id = goal.parent_goal_id || null
   goalFormError.value = ''
   goalFormOpen.value = true
 }
+
+// Un objectif ne peut pas être son propre parent (déjà refusé par l'API,
+// filtré ici pour ne pas même le proposer).
+const parentGoalOptions = computed(() => goals.value.filter((g) => g.id !== editingGoalId.value))
 
 const saveGoal = async () => {
   savingGoal.value = true
@@ -979,6 +1268,19 @@ const loadKpis = async () => {
     projectKpis.value = res.data || []
   } catch {
     projectKpis.value = []
+  }
+}
+
+// Plan §F — budget prévu de l'activité (sélecteur sur le formulaire de
+// création). Best-effort : un field_agent (pas d'accès à budgets()) verra
+// simplement le sélecteur vide plutôt qu'une erreur bloquante.
+const budgetLines = ref([])
+const loadBudgetLines = async () => {
+  try {
+    const res = await apiFetch(`/v1/projects/${route.params.id}/finance/budgets`)
+    budgetLines.value = res.data || []
+  } catch {
+    budgetLines.value = []
   }
 }
 
@@ -1028,12 +1330,55 @@ const saveLinkedKpis = async () => {
   }
 }
 
+// ── Mini-création KPI depuis le cadre logique — même endpoint que /kpis,
+// mais relie directement le nouvel indicateur à l'entrée en cours d'édition
+// plutôt que de faire quitter la composition de la chaîne de résultats.
+const createKpiOpen = ref(false)
+const savingKpi = ref(false)
+const createKpiError = ref('')
+const createKpiForm = reactive({ name: '', target_value: null, unit: '', frequency: 'monthly' })
+
+const openCreateKpiFromLogframe = () => {
+  createKpiForm.name = ''
+  createKpiForm.target_value = null
+  createKpiForm.unit = ''
+  createKpiForm.frequency = 'monthly'
+  createKpiError.value = ''
+  createKpiOpen.value = true
+}
+
+const saveCreateKpiFromLogframe = async () => {
+  savingKpi.value = true
+  createKpiError.value = ''
+  try {
+    const res = await apiFetch(`/v1/projects/${route.params.id}/kpis`, {
+      method: 'POST',
+      body: {
+        type: 'project',
+        name: createKpiForm.name,
+        target_value: createKpiForm.target_value,
+        unit: createKpiForm.unit,
+        frequency: createKpiForm.frequency,
+      },
+    })
+    await loadKpis()
+    logframeForm.kpi_id = res.data?.id ? String(res.data.id) : ''
+    createKpiOpen.value = false
+  } catch (error) {
+    createKpiError.value = error?.data?.message || 'Vérifiez les champs du formulaire.'
+  } finally {
+    savingKpi.value = false
+  }
+}
+
 // ── Création/édition/suppression d'activité (portées depuis activities.vue) ─
 const activityFormOpen = ref(false)
 const editingActivityId = ref(null)
 const savingActivity = ref(false)
 const activityFormError = ref('')
-const activityForm = reactive({ name: '', description: '', goal_id: '', start_date: '', end_date: '', status: 'pending' })
+// Plan §F — budget prévu, KPI lié et collaborateurs, capturés dès la
+// création plutôt que via un aller-retour séparé après coup.
+const activityForm = reactive({ name: '', description: '', goal_id: '', start_date: '', end_date: '', status: 'pending', budget_line_id: '', kpi_id: '', assignee_ids: [] })
 
 const loadActivities = async () => {
   try {
@@ -1050,15 +1395,19 @@ const openCreateActivity = () => {
   editingActivityId.value = null
   activityForm.name = ''
   activityForm.description = ''
-  activityForm.goal_id = goals.value[0]?.id || ''
+  // Plan §E — seul un objectif "Résultat Attendu" peut recevoir une activité.
+  activityForm.goal_id = resultLevelGoals.value[0]?.id || ''
   activityForm.start_date = ''
   activityForm.end_date = ''
   activityForm.status = 'pending'
+  activityForm.budget_line_id = ''
+  activityForm.kpi_id = ''
+  activityForm.assignee_ids = []
   // Cahier des charges hierarchy : une activité appartient toujours à un
   // objectif — sans objectif existant, la création est bloquée côté backend.
-  activityFormError.value = goals.value.length
+  activityFormError.value = resultLevelGoals.value.length
     ? ''
-    : "Créez d'abord un objectif dans l'onglet Objectifs — une activité doit obligatoirement en dépendre."
+    : "Créez d'abord un objectif de niveau \"Résultat Attendu\" dans l'onglet Objectifs — une activité doit obligatoirement en dépendre."
   activityFormOpen.value = true
 }
 
@@ -1068,6 +1417,8 @@ const openEditActivity = (activity) => {
   activityForm.description = activity.description || ''
   activityForm.end_date = toDateInput(activity.end_date)
   activityForm.status = activity.status
+  activityForm.budget_line_id = activity.budget_line_id || ''
+  activityForm.kpi_id = activity.kpi_id || ''
   activityFormError.value = ''
   activityFormOpen.value = true
 }
@@ -1077,13 +1428,16 @@ const saveActivity = async () => {
   activityFormError.value = ''
   try {
     if (editingActivityId.value) {
-      const { name, description, end_date, status } = activityForm
+      const { name, description, end_date, status, budget_line_id, kpi_id } = activityForm
       await apiFetch(`/v1/projects/${route.params.id}/activities/${editingActivityId.value}`, {
         method: 'PUT',
-        body: { name, description, end_date, status },
+        body: { name, description, end_date, status, budget_line_id: budget_line_id || null, kpi_id: kpi_id || null },
       })
     } else {
-      await apiFetch(`/v1/projects/${route.params.id}/activities`, { method: 'POST', body: { ...activityForm } })
+      await apiFetch(`/v1/projects/${route.params.id}/activities`, {
+        method: 'POST',
+        body: { ...activityForm, budget_line_id: activityForm.budget_line_id || null, kpi_id: activityForm.kpi_id || null },
+      })
     }
     activityFormOpen.value = false
     await Promise.all([loadGoals(), loadActivities()])
@@ -1160,12 +1514,27 @@ const calendarItems = computed(() => {
 const router = useRouter()
 
 const removeProject = async () => {
-  if (!confirm(`Es-tu sûr de vouloir supprimer le projet "${project.value.name}" ? Cette action est irréversible.`)) return
+  const message = `Es-tu sûr de vouloir supprimer le projet "${project.value.name}" ?`
+    + ' S\'il contient des activités ou dépenses, il sera archivé (restaurable). Sinon, suppression définitive.'
+  if (!confirm(message)) return
   try {
-    await apiFetch(`/v1/projects/${route.params.id}`, { method: 'DELETE' })
+    const res = await apiFetch(`/v1/projects/${route.params.id}`, { method: 'DELETE' })
+    // Plan §2.1 — réponse différenciée archivage vs suppression définitive.
+    alert(res?.deleted_permanently ? 'Projet supprimé définitivement.' : 'Projet archivé.')
     router.push('/projects')
   } catch (error) {
     alert(error?.data?.message || 'Impossible de supprimer ce projet.')
+  }
+}
+
+const restoreProject = async () => {
+  if (!confirm(`Restaurer le projet "${project.value.name}" ?`)) return
+  try {
+    const res = await apiFetch(`/v1/projects/${route.params.id}/restore`, { method: 'POST' })
+    project.value = res.data
+    alert('Projet restauré.')
+  } catch (error) {
+    alert(error?.data?.message || 'Impossible de restaurer ce projet.')
   }
 }
 
@@ -1275,7 +1644,7 @@ const unblockActivity = async (activity) => {
 
 // ── Relance manuelle des assigné(e)s en retard (Priorité 3) ──────────────
 const isActivityOverdue = (activity) =>
-  !['completed', 'cancelled'].includes(activity.status) && !!activity.end_date && new Date(activity.end_date) < new Date()
+  !['completed', 'cancelled', 'awaiting_validation'].includes(activity.status) && !!activity.end_date && new Date(activity.end_date) < new Date()
 
 const overdueAssignees = (activity) => {
   const ids = new Set(activity.assignee_ids || [])
@@ -1365,9 +1734,99 @@ const toggleAssignee = async (activity, userId) => {
   }
 }
 
+// ── Cadre logique (§5.2) ────────────────────────────────────────────────
+const logframeEntries = ref([])
+const logframeLoading = ref(false)
+const logframeModalOpen = ref(false)
+const logframeEditing = ref(null)
+const savingLogframe = ref(false)
+const logframeError = ref('')
+const logframeLevels = ['global', 'specific', 'result']
+const logframeForm = reactive({ level: 'specific', goal_id: '', kpi_id: '', means_of_verification: '', assumptions: '' })
+
+const logframeLevelLabel = (level) => ({
+  global: 'Objectif global',
+  specific: 'Objectifs spécifiques',
+  result: 'Résultats attendus',
+}[level] || level)
+
+const logframeGoalsByLevel = computed(() => {
+  const levelMap = { global: 'global', specific: 'specific', result: 'specific' }
+  return (goals.value || []).filter((g) => g.level === levelMap[logframeForm.level])
+})
+
+const goalLevelPrefix = (g) => {
+  if (g.level === 'global') return '🌍 '
+  if (g.level === 'specific') return '• '
+  return '— '
+}
+
+const logframeGroups = computed(() =>
+  logframeLevels.map((level) => ({
+    level,
+    entries: logframeEntries.value.filter((e) => e.level === level),
+  })).filter((g) => g.entries.length)
+)
+
+const formatLogframeNumber = (v) => Number(v ?? 0).toLocaleString('fr-FR', { maximumFractionDigits: 2 })
+
+const loadLogframe = async () => {
+  logframeLoading.value = true
+  try {
+    const res = await apiFetch(`/v1/projects/${route.params.id}/logframe`)
+    logframeEntries.value = res.data || []
+  } catch {
+    logframeEntries.value = []
+  } finally {
+    logframeLoading.value = false
+  }
+}
+
+const openLogframeEntry = (entry = null) => {
+  logframeEditing.value = entry
+  logframeForm.level = entry?.level || 'specific'
+  logframeForm.goal_id = entry?.goal_id ? String(entry.goal_id) : ''
+  logframeForm.kpi_id = entry?.kpi_id ? String(entry.kpi_id) : ''
+  logframeForm.means_of_verification = entry?.means_of_verification || ''
+  logframeForm.assumptions = entry?.assumptions || ''
+  logframeError.value = ''
+  logframeModalOpen.value = true
+}
+
+const saveLogframeEntry = async () => {
+  savingLogframe.value = true
+  logframeError.value = ''
+  try {
+    const payload = {
+      level: logframeForm.level,
+      goal_id: logframeForm.goal_id || null,
+      kpi_id: logframeForm.kpi_id || null,
+      means_of_verification: logframeForm.means_of_verification || undefined,
+      assumptions: logframeForm.assumptions || undefined,
+    }
+    if (logframeEditing.value) {
+      await apiFetch(`/v1/projects/${route.params.id}/logframe/${logframeEditing.value.id}`, { method: 'PUT', body: payload })
+    } else {
+      await apiFetch(`/v1/projects/${route.params.id}/logframe`, { method: 'POST', body: payload })
+    }
+    logframeModalOpen.value = false
+    await loadLogframe()
+  } catch (error) {
+    logframeError.value = error?.data?.message || 'Vérifiez les champs du formulaire.'
+  } finally {
+    savingLogframe.value = false
+  }
+}
+
+const removeLogframeEntry = async (entry) => {
+  if (!confirm('Supprimer cette entrée du cadre logique ?')) return
+  await apiFetch(`/v1/projects/${route.params.id}/logframe/${entry.id}`, { method: 'DELETE' })
+  await loadLogframe()
+}
+
 onMounted(async () => {
   if (!currentUser.value) await me().catch(() => {})
-  await Promise.all([loadProject(), loadGoals(), loadOrgUsers(), loadProjectTypes(), loadActivities(), loadGoalGroups(), loadKpis(), loadActivityKpis()])
+  await Promise.all([loadProject(), loadGoals(), loadOrgUsers(), loadProjectTypes(), loadActivities(), loadGoalGroups(), loadKpis(), loadActivityKpis(), loadLogframe(), loadBudgetLines()])
 
   // Deep-link from a comment/mention notification (CommentController) — the
   // Discussion card only exists once `project` has loaded AND the

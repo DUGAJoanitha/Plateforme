@@ -2,6 +2,8 @@
 
 namespace Tests\Feature\Api;
 
+use App\Models\Activity;
+use App\Models\BudgetLine;
 use App\Models\KPI;
 use App\Models\Organisation;
 use App\Models\Programme;
@@ -146,5 +148,57 @@ class ProgrammeTest extends TestCase
         Sanctum::actingAs($this->user, ['*']);
 
         $this->getJson("/api/v1/programmes/{$programme->id}/kpis/aggregated")->assertStatus(403);
+    }
+
+    public function test_execution_overview_aggregates_physical_and_financial_execution(): void
+    {
+        $programme = Programme::factory()->create(['org_id' => $this->org->id]);
+        $projectA = Project::factory()->create(['org_id' => $this->org->id, 'programme_id' => $programme->id]);
+        $projectB = Project::factory()->create(['org_id' => $this->org->id, 'programme_id' => $programme->id]);
+
+        // Physical: 2 completed / 4 activities total → 50%.
+        Activity::factory()->create(['project_id' => $projectA->id, 'status' => 'completed']);
+        Activity::factory()->create(['project_id' => $projectA->id, 'status' => 'in_progress']);
+        Activity::factory()->create(['project_id' => $projectB->id, 'status' => 'completed']);
+        Activity::factory()->create(['project_id' => $projectB->id, 'status' => 'pending']);
+
+        // Financial: allocated 1000, spent 400 → 40%.
+        BudgetLine::factory()->create(['project_id' => $projectA->id, 'allocated' => 600, 'spent' => 300]);
+        BudgetLine::factory()->create(['project_id' => $projectB->id, 'allocated' => 400, 'spent' => 100]);
+
+        Sanctum::actingAs($this->user, ['*']);
+
+        $this->getJson("/api/v1/programmes/{$programme->id}/execution-overview")
+            ->assertStatus(200)
+            ->assertJsonPath('data.projects_count', 2)
+            ->assertJsonPath('data.physical_execution.completed_activities', 2)
+            ->assertJsonPath('data.physical_execution.total_activities', 4)
+            ->assertJsonPath('data.physical_execution.completion_rate_%', 50)
+            ->assertJsonPath('data.financial_execution.allocated', 1000)
+            ->assertJsonPath('data.financial_execution.spent', 400)
+            ->assertJsonPath('data.financial_execution.consumption_rate_%', 40);
+    }
+
+    public function test_execution_overview_returns_zeroes_without_activities_or_budget(): void
+    {
+        $programme = Programme::factory()->create(['org_id' => $this->org->id]);
+
+        Sanctum::actingAs($this->user, ['*']);
+
+        $this->getJson("/api/v1/programmes/{$programme->id}/execution-overview")
+            ->assertStatus(200)
+            ->assertJsonPath('data.physical_execution.total_activities', 0)
+            ->assertJsonPath('data.physical_execution.completion_rate_%', 0)
+            ->assertJsonPath('data.financial_execution.consumption_rate_%', 0);
+    }
+
+    public function test_cannot_access_execution_overview_of_another_organisations_programme(): void
+    {
+        $otherOrg = Organisation::factory()->create();
+        $programme = Programme::factory()->create(['org_id' => $otherOrg->id]);
+
+        Sanctum::actingAs($this->user, ['*']);
+
+        $this->getJson("/api/v1/programmes/{$programme->id}/execution-overview")->assertStatus(403);
     }
 }

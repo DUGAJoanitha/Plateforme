@@ -60,9 +60,20 @@ class GoalController extends \App\Http\Controllers\Controller
             'owner_id' => 'nullable|exists:users,id',
             'due_date' => 'nullable|date|after_or_equal:today',
             'status' => [Rule::in(['not_started', 'in_progress', 'achieved', 'late'])],
+            // Plan §E — omis, le défaut 'result' s'applique (comportement
+            // historique : tout objectif créé sans précision porte des
+            // activités, comme avant l'existence de ce champ).
+            'level' => ['sometimes', Rule::in(Goal::LEVELS)],
+            'parent_goal_id' => [
+                'nullable',
+                Rule::exists('goals', 'id')->where('project_id', $project->id),
+            ],
         ]);
 
-        $goal = $project->goals()->create($validated);
+        // refresh() so DB-only defaults (level='result' when omitted) come
+        // back in the response instead of the in-memory null create() left
+        // unset — same pattern as ActivityController::store().
+        $goal = $project->goals()->create($validated)->refresh();
 
         // No auto-generated tracking KPI: it produced permanently-unused
         // "0%" KPIs when nobody remembered to record a measurement (the
@@ -87,7 +98,21 @@ class GoalController extends \App\Http\Controllers\Controller
             'owner_id' => 'nullable|exists:users,id',
             'due_date' => 'nullable|date',
             'status' => [Rule::in(['not_started', 'in_progress', 'achieved', 'late'])],
+            'level' => ['sometimes', Rule::in(Goal::LEVELS)],
+            'parent_goal_id' => [
+                'sometimes',
+                'nullable',
+                Rule::exists('goals', 'id')->where('project_id', $project->id),
+            ],
         ]);
+
+        if (($validated['level'] ?? $goal->level) !== 'result' && $goal->activities()->exists()) {
+            abort(422, "Impossible de changer le niveau : cet objectif a des activités liées, réservées au niveau \"Résultat Attendu\".");
+        }
+
+        if (($validated['parent_goal_id'] ?? null) === $goal->id) {
+            abort(422, 'Un objectif ne peut pas être son propre parent.');
+        }
 
         $goal->update($validated);
 

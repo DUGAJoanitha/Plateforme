@@ -6,6 +6,7 @@ use App\Concerns\AuthorizesOrganisation;
 use App\Models\Activity;
 use App\Models\ActivityAttachment;
 use App\Models\ActivityReport;
+use App\Models\Goal;
 use App\Models\Notification;
 use App\Models\Project;
 use App\Models\User;
@@ -128,10 +129,29 @@ class ActivityController extends \App\Http\Controllers\Controller
             // matches the frontend's assignee picker, which only ever shows
             // project.members.
             'responsible_id' => ['nullable', Rule::exists('project_user', 'user_id')->where('project_id', $project->id)],
+            // Plan §F — collaborateurs (support team, ne gèrent pas le statut,
+            // cf. assignees() sur le modèle) : optionnels dès la création,
+            // au lieu d'exiger un aller-retour via syncAssignees() après coup.
+            'assignee_ids' => ['sometimes', 'array'],
+            'assignee_ids.*' => Rule::exists('project_user', 'user_id')->where('project_id', $project->id),
+            // Plan §F — budget prévu et indicateur liés, tous deux optionnels.
+            'budget_line_id' => ['nullable', Rule::exists('budget_lines', 'id')->where('project_id', $project->id)],
+            'kpi_id' => ['nullable', Rule::exists('kpis', 'id')->where('project_id', $project->id)],
             'start_date' => 'required|date|after_or_equal:today',
             'end_date' => 'required|date|after:start_date',
             'depends_on' => 'nullable|exists:activities,id',
         ]);
+
+        // Plan §E — une Activité ne peut se rattacher qu'à un objectif de
+        // niveau "Résultat Attendu" (result) : c'est le seul niveau qui a
+        // vocation à porter des activités dans la chaîne de résultats.
+        $goal = Goal::find($validated['goal_id']);
+        if ($goal->level !== 'result') {
+            abort(422, "Une activité ne peut être rattachée qu'à un objectif de niveau \"Résultat Attendu\".");
+        }
+
+        $assigneeIds = $validated['assignee_ids'] ?? [];
+        unset($validated['assignee_ids']);
 
         // No status at creation, ever — a new activity always starts
         // 'pending' (the DB default). It's not the coordinator's call to
@@ -144,10 +164,28 @@ class ActivityController extends \App\Http\Controllers\Controller
         // syncFromActivities()) — if that side effect throws, the activity
         // insert must roll back with it, not persist while the request
         // still reports a 500 to the client.
-        $activity = DB::transaction(fn () => $project->activities()->create($validated)->refresh());
+        $activity = DB::transaction(function () use ($project, $validated, $assigneeIds) {
+            $activity = $project->activities()->create($validated)->refresh();
+            if (!empty($assigneeIds)) {
+                $activity->assignees()->sync($assigneeIds);
+            }
+
+            return $activity;
+        });
 
         if ($activity->responsible_id) {
             $this->notifyAssignment($activity, $project);
+        }
+
+        foreach (User::whereIn('id', $assigneeIds)->get() as $user) {
+            $this->notifications->notifyUser(
+                $user,
+                'assigned',
+                'Nouvelle activité assignée',
+                "Vous avez été ajouté(e) comme collaborateur sur l'activité \"{$activity->name}\" du projet \"{$project->name}\".",
+                "/projects/{$project->id}",
+                ['activity_id' => $activity->id, 'project_id' => $project->id],
+            );
         }
 
         return response()->json([
@@ -172,10 +210,16 @@ class ActivityController extends \App\Http\Controllers\Controller
             // activity always belongs to exactly one, never none.
             'goal_id' => ['sometimes', Rule::exists('goals', 'id')->where('project_id', $project->id)],
             'responsible_id' => ['nullable', Rule::exists('project_user', 'user_id')->where('project_id', $project->id)],
-            'status' => 'in:pending,in_progress,blocked,completed,cancelled',
+            'budget_line_id' => ['sometimes', 'nullable', Rule::exists('budget_lines', 'id')->where('project_id', $project->id)],
+            'kpi_id' => ['sometimes', 'nullable', Rule::exists('kpis', 'id')->where('project_id', $project->id)],
+            'status' => 'in:pending,in_progress,blocked,awaiting_validation,completed,cancelled',
             'progress' => 'integer|between:0,100',
             'end_date' => 'date|after:start_date',
         ]);
+
+        if (isset($validated['goal_id']) && Goal::find($validated['goal_id'])->level !== 'result') {
+            abort(422, "Une activité ne peut être rattachée qu'à un objectif de niveau \"Résultat Attendu\".");
+        }
 
         // "Achat matériel" doit être terminée avant "Déploiement terrain" —
         // starting or completing a dependent activity is rejected while its
@@ -211,6 +255,22 @@ class ActivityController extends \App\Http\Controllers\Controller
         $dependency = $activity->blockingDependency();
         if ($dependency) {
             abort(422, "Cette activité dépend de \"{$dependency->name}\", qui n'est pas encore terminée.");
+        }
+    }
+
+    /**
+     * Plan §G — an activity with a field submission sitting in
+     * 'awaiting_validation' can't be closed through the blunt toggle/complete
+     * endpoints: only FieldController::validateSubmission() (the Responsable
+     * S&E's explicit approval, after checking the KPI value and the
+     * justificatif) may close it out. Rejecting the submission
+     * (FieldController::rejectSubmission()) is what bounces it back to
+     * 'in_progress' and re-opens these endpoints again.
+     */
+    private function abortIfAwaitingFieldValidation(Activity $activity): void
+    {
+        if ($activity->status === 'awaiting_validation') {
+            abort(422, "Cette activité a une soumission terrain en attente de validation — utilisez l'écran de validation S&E.");
         }
     }
 
@@ -376,6 +436,7 @@ class ActivityController extends \App\Http\Controllers\Controller
             ]);
         } else {
             $this->abortIfBlocked($activity);
+            $this->abortIfAwaitingFieldValidation($activity);
 
             $activity->update([
                 'progress_before_completion' => $activity->progress,
@@ -401,12 +462,16 @@ class ActivityController extends \App\Http\Controllers\Controller
     {
         $this->authorizeProject($project);
         if ($activity->project_id !== $project->id) abort(404);
+        // Was missing entirely — any authenticated org member could close
+        // out any activity. Same ability as toggle-completion below.
+        $this->authorize('updateProgress', $activity);
 
         $validated = $request->validate([
             'completion_note' => 'nullable|string',
         ]);
 
         $this->abortIfBlocked($activity);
+        $this->abortIfAwaitingFieldValidation($activity);
 
         $activity->markComplete();
 

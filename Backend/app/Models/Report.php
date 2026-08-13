@@ -10,6 +10,7 @@ class Report extends Model
         'project_id',
         'user_id',
         'title',
+        'due_date',
         'type',
         'file_path',
         'parameters',
@@ -18,6 +19,7 @@ class Report extends Model
 
     protected $casts = [
         'parameters' => 'array',
+        'due_date'   => 'date',
     ];
 
     public function project()

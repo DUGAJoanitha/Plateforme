@@ -125,14 +125,31 @@ class FieldSubmission extends Model
     /**
      * A form is always tied to one specific activity once created through
      * the normal flow (FieldController::storeForm() requires activity_id) —
-     * it's that activity's one deliverable, so a clean (non-flagged, or a
-     * flagged one that turned out to be a false positive) submission closes
-     * the activity out. Called once evidence has actually cleared the
-     * anti-fraud check — see ValidateFieldSubmissionEvidenceJob's clean path
-     * and FieldController::clearFlag(). Never touches a 'cancelled'
-     * activity, and update() is a no-op if it's already 'completed' —
-     * Activity::updated()'s notifyManagersOfCompletion()/
-     * generateClosureReport() only fire on an actual status transition.
+     * it's that activity's one deliverable. Plan §G: evidence clearing the
+     * anti-fraud check (job's clean path, or a flag lifted as a false
+     * positive — FieldController::clearFlag()) no longer closes the
+     * activity outright; it only moves it to 'awaiting_validation', so a
+     * human (Responsable S&E) still has to look at the KPI value and the
+     * justificatif before the activity counts as done — see
+     * completeLinkedActivity() below, the only path that still does that.
+     */
+    public function markLinkedActivityAwaitingValidation(): void
+    {
+        $activityId = $this->form?->activity_id;
+        if ($activityId === null) {
+            return;
+        }
+
+        Activity::find($activityId)?->markAwaitingValidation();
+    }
+
+    /**
+     * Plan §G — the ONLY path that actually closes a FieldForm-linked
+     * activity out: FieldController::validateSubmission(), the Responsable
+     * S&E's explicit approval. Never touches a 'cancelled' activity, and
+     * update() is a no-op if it's already 'completed' — Activity::updated()'s
+     * notifyManagersOfCompletion()/generateClosureReport() only fire on an
+     * actual status transition.
      */
     public function completeLinkedActivity(): void
     {

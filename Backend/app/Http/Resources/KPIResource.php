@@ -43,6 +43,15 @@ class KPIResource extends JsonResource
                     'value' => $measure->value,
                     'collected_at' => $measure->collected_at,
                     'source' => $measure->source,
+                    // §5.3 — ventilation optionnelle par dimension (chargée
+                    // via measures.breakdowns), absente si aucune n'existe.
+                    'breakdowns' => $measure->relationLoaded('breakdowns')
+                        ? $measure->breakdowns->map(fn ($b) => [
+                            'dimension' => $b->dimension,
+                            'breakdown_key' => $b->breakdown_key,
+                            'value' => (float) $b->value,
+                        ])->values()
+                        : [],
                 ])),
         ];
     }

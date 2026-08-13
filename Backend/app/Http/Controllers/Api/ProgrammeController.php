@@ -2,6 +2,8 @@
 
 namespace App\Http\Controllers\Api;
 
+use App\Models\Activity;
+use App\Models\BudgetLine;
 use App\Models\KPI;
 use App\Models\Programme;
 use App\Models\User;
@@ -114,6 +116,15 @@ class ProgrammeController extends \App\Http\Controllers\Controller
      * sûr pour un bailleur, sans besoin de bloquer son accès comme sur les
      * KPI bruts d'un projet (voir KPIPolicy).
      */
+    /**
+     * GET /api/v1/programmes/{programme}/kpis/aggregated
+     * Regroupe par nom les KPI de tous les projets du programme (moyenne de
+     * performance, nombre de projets contribuant à chaque indicateur, taux de
+     * réalisation global du programme). Ne renvoie jamais le détail par
+     * projet sous-jacent — c'est cette agrégation même qui rend l'endpoint
+     * sûr pour un bailleur, sans besoin de bloquer son accès comme sur les
+     * KPI bruts d'un projet (voir KPIPolicy).
+     */
     public function aggregatedKpis(Programme $programme): JsonResponse
     {
         $this->authorizeOrg($programme);
@@ -134,6 +145,45 @@ class ProgrammeController extends \App\Http\Controllers\Controller
             'programme_realisation_rate' => $kpis->count() ? round($kpis->avg(fn (KPI $kpi) => $kpi->calculatePerformance()), 1) : 0,
             'projects_count' => $projectIds->count(),
             'kpis_count' => $kpis->count(),
+        ]);
+    }
+
+    /**
+     * GET /api/v1/programmes/{programme}/execution-overview
+     * Agrège, au niveau programme, le taux d'exécution physique (% d'activités
+     * complétées) et financier (% du budget consommé) de l'ensemble des projets
+     * enfants. Réutilise les données déjà saisies (Activity.status,
+     * BudgetLine.allocated/spent) — aucune nouvelle logique métier, juste une
+     * agrégation additive. Le taux physique suit le même calcul que le projet
+     * (completed / total), le taux financier agrège spent/allocated toutes
+     * lignes budgétaires confondues.
+     */
+    public function executionOverview(Programme $programme): JsonResponse
+    {
+        $this->authorizeOrg($programme);
+
+        $projectIds = $programme->projects()->pluck('id');
+
+        $totalActivities = Activity::whereIn('project_id', $projectIds)->count();
+        $completedActivities = Activity::whereIn('project_id', $projectIds)->where('status', 'completed')->count();
+
+        $allocated = (float) BudgetLine::whereIn('project_id', $projectIds)->sum('allocated');
+        $spent = (float) BudgetLine::whereIn('project_id', $projectIds)->sum('spent');
+
+        return response()->json([
+            'data' => [
+                'projects_count' => $projectIds->count(),
+                'physical_execution' => [
+                    'completed_activities' => $completedActivities,
+                    'total_activities' => $totalActivities,
+                    'completion_rate_%' => $totalActivities > 0 ? round(($completedActivities / $totalActivities) * 100, 1) : 0,
+                ],
+                'financial_execution' => [
+                    'allocated' => $allocated,
+                    'spent' => $spent,
+                    'consumption_rate_%' => $allocated > 0 ? round(($spent / $allocated) * 100, 1) : 0,
+                ],
+            ],
         ]);
     }
 }

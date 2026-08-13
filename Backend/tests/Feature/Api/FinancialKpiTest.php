@@ -24,7 +24,9 @@ class FinancialKpiTest extends TestCase
     use RefreshDatabase;
 
     private Organisation $org;
+
     private Project $project;
+
     private User $coordinator;
 
     protected function setUp(): void
@@ -174,7 +176,10 @@ class FinancialKpiTest extends TestCase
             'current_value' => 0,
         ]);
 
-        Sanctum::actingAs($this->coordinator, ['*']);
+        // Plan §2.3 — le Coordinateur ne peut plus éditer budget_total ; on
+        // exerce donc la resynchronisation avec un rôle à accès complet.
+        $seManager = User::factory()->create(['org_id' => $this->org->id, 'role' => 'se_manager']);
+        Sanctum::actingAs($seManager, ['*']);
         $this->putJson("/api/v1/projects/{$this->project->id}", ['budget_total' => 15_000_000])
             ->assertStatus(200);
 

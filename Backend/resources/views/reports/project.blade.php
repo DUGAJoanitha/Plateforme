@@ -76,6 +76,9 @@
             </div>
         </div>
         <div class="report-title">{{ $report->title }}</div>
+        @if(($report->type ?? null) === 'funder' && $project->funder_name)
+        <div class="header-subtitle" style="margin-top:6px;font-size:11px;color:#16233b;">Bailleur : {{ $project->funder_name }}</div>
+        @endif
     </div>
 
     {{-- FOOTER (rendu en bas de chaque page par dompdf) --}}
@@ -239,6 +242,47 @@
         <p style="text-align:right;font-weight:bold;font-size:11px;margin-top:-10px;margin-bottom:20px;color:#16233b;">
             Total dépensé : {{ number_format($totSpent, 0, ',', ' ') }} / {{ number_format($totAlloc, 0, ',', ' ') }} FCFA
         </p>
+        @endif
+
+        {{-- ═══ DÉTAIL DES DÉPENSES (bailleur) ═══ --}}
+        @if(isset($funderExpenses) && $funderExpenses->count())
+        <h2>Détail des Dépenses</h2>
+        <table>
+            <thead>
+                <tr>
+                    <th>Date</th>
+                    <th>Ligne budgétaire</th>
+                    <th>Description</th>
+                    <th>Montant (FCFA)</th>
+                    <th>Statut</th>
+                    <th>Pièces jointes</th>
+                </tr>
+            </thead>
+            <tbody>
+            @foreach($funderExpenses as $expense)
+                @php
+                    $expStatusBadge = match($expense->status) {
+                        'validated' => 'badge-success',
+                        'rejected' => 'badge-danger',
+                        default => 'badge-warning',
+                    };
+                    $expStatusLabel = match($expense->status) {
+                        'validated' => 'Validée',
+                        'rejected' => 'Rejetée',
+                        default => 'En attente',
+                    };
+                @endphp
+                <tr>
+                    <td>{{ optional($expense->created_at)->format('d/m/Y') }}</td>
+                    <td>{{ $expense->budget_line_category }}</td>
+                    <td>{{ $expense->description ?: '—' }}</td>
+                    <td>{{ number_format($expense->amount, 0, ',', ' ') }}</td>
+                    <td><span class="badge {{ $expStatusBadge }}">{{ $expStatusLabel }}</span></td>
+                    <td>{{ $expense->attachments->count() ?: ($expense->proof_url ? 1 : 0) }}</td>
+                </tr>
+            @endforeach
+            </tbody>
+        </table>
         @endif
 
         {{-- ═══ RISQUES ═══ --}}

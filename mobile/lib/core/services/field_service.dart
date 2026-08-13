@@ -36,6 +36,7 @@ class FieldService {
     double? gpsLng,
     DateTime? capturedAt,
     List<String> photoPaths = const [],
+    List<String> documentPaths = const [],
     String? signaturePath,
   }) async {
     final fields = <String, String>{
@@ -46,8 +47,12 @@ class FieldService {
       if (capturedAt != null) 'captured_at': capturedAt.toIso8601String(),
     };
 
+    // Plan §8.1 — documents (PDF) ride the existing photos[] multipart field:
+    // the backend's submitData validation now accepts pdf alongside the
+    // original image formats, so no API contract change is needed.
     final files = <String, List<String>>{
-      if (photoPaths.isNotEmpty) 'photos[]': photoPaths,
+      if (photoPaths.isNotEmpty || documentPaths.isNotEmpty)
+        'photos[]': [...photoPaths, ...documentPaths],
       if (signaturePath != null) 'signature': [signaturePath],
     };
 

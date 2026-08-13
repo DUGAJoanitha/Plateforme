@@ -75,7 +75,11 @@ const labelWidth = 140
 const statusColors = {
   pending: '#e7e8ea',
   in_progress: '#16215a',
-  blocked: '#4a8fa8',
+  blocked: '#6b7a99',
+  // Plan §G — soumission terrain en attente de validation S&E, distinct de
+  // "Bloquée" (dépendance non résolue) et de "Terminée" (couleur propre,
+  // ne partage plus #4a8fa8 avec Terminée).
+  awaiting_validation: '#c98a2c',
   completed: '#4a8fa8',
   cancelled: '#8a9099',
 }
@@ -83,6 +87,7 @@ const statusLabels = {
   pending: 'À faire',
   in_progress: 'En cours',
   blocked: 'Bloquée',
+  awaiting_validation: 'En attente de validation',
   completed: 'Terminée',
   cancelled: 'Annulée',
 }
@@ -92,6 +97,7 @@ const legend = [
   { label: 'À faire', color: statusColors.pending },
   { label: 'En cours', color: statusColors.in_progress },
   { label: 'Bloquée', color: statusColors.blocked },
+  { label: 'En attente de validation', color: statusColors.awaiting_validation },
   { label: 'Terminée', color: statusColors.completed },
   { label: 'En retard', color: '#ba1a1a' },
 ]
@@ -127,7 +133,8 @@ const rangeValid = computed(() => rangeStart.value !== null && rangeEnd.value > 
 const rangeSpan = computed(() => (rangeValid.value ? rangeEnd.value - rangeStart.value : 0))
 
 const isOverdue = (activity) =>
-  !!activity.end_date && new Date(activity.end_date).getTime() < Date.now() && !['completed', 'cancelled'].includes(activity.status)
+  !!activity.end_date && new Date(activity.end_date).getTime() < Date.now()
+  && !['completed', 'cancelled', 'awaiting_validation'].includes(activity.status)
 
 const barStyle = (activity) => {
   if (!activity.start_date || !activity.end_date || !rangeValid.value) return null

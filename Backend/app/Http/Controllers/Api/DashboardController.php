@@ -58,7 +58,7 @@ class DashboardController extends \App\Http\Controllers\Controller
             ->groupBy('role')
             ->pluck('count', 'role');
 
-        $projectsByStatus = Project::query()
+        $projectsByStatus = $this->applyArchivedFilter(Project::query())
             ->select('status', DB::raw('count(*) as count'))
             ->groupBy('status')
             ->pluck('count', 'status');
@@ -70,8 +70,8 @@ class DashboardController extends \App\Http\Controllers\Controller
                 'by_role' => $usersByRole,
             ],
             'projects' => [
-                'total' => Project::count(),
-                'active_total' => Project::where('status', 'active')->count(),
+                'total' => $this->applyArchivedFilter(Project::query())->count(),
+                'active_total' => $this->applyArchivedFilter(Project::query())->where('status', 'active')->count(),
                 'by_status' => $projectsByStatus,
             ],
             'system_alerts' => [
@@ -155,7 +155,7 @@ class DashboardController extends \App\Http\Controllers\Controller
         $this->guard('coordinator');
         $user = auth()->user();
 
-        $projects = Project::where('org_id', $user->org_id)->get();
+        $projects = $this->applyArchivedFilter(Project::where('org_id', $user->org_id))->get();
         $projectIds = $projects->pluck('id');
 
         $projectsSummary = $projects->map(function (Project $project) {
@@ -228,7 +228,7 @@ class DashboardController extends \App\Http\Controllers\Controller
         // from this KPI-focused view — this dashboard is specifically about
         // the indicators someone defined, not budget/activity data that
         // already has its own dedicated dashboards.
-        $projects = Project::where('org_id', $user->org_id)
+        $projects = $this->applyArchivedFilter(Project::where('org_id', $user->org_id))
             ->with(['kpis' => fn ($q) => $q->where('type', 'project')])
             ->get();
 
@@ -683,7 +683,14 @@ class DashboardController extends \App\Http\Controllers\Controller
         // Excludes the two automatic aggregate KPIs ('financial'/'activity')
         // — budget_consumption_rate/progress below already cover that
         // ground from real Finance/activity data directly.
+        //
+        // Same rule as AuthorizesOrganisation::authorizeProject() for
+        // partner: scoped to the project(s) they actually fund
+        // (project_user), not every project in the organisation. This
+        // endpoint predates that trait and queries Project directly, so
+        // the filter is repeated here rather than routed through it.
         $projects = Project::where('org_id', $user->org_id)
+            ->whereHas('members', fn ($q) => $q->where('users.id', $user->id))
             ->with(['kpis' => fn ($q) => $q->where('type', 'project')])
             ->get();
 
@@ -734,6 +741,29 @@ class DashboardController extends \App\Http\Controllers\Controller
                 ->limit(10)
                 ->get(['id', 'project_id', 'title', 'type', 'created_at']),
         ]]);
+    }
+
+    /**
+     * Plan §2.2 — same `?include_archived=true|false|only` contract as
+     * ProjectController::index(), applied to the project-overview dashboards
+     * (superAdmin/coordinator/seManager). Default 'false' leaves the
+     * SoftDeletes global scope untouched — existing callers see no change.
+     * Not wired into fieldAgent/accountant/donor: those are per-user
+     * operational views (my tasks, pending expenses, funded projects), not
+     * a project browser, so an archived toggle doesn't fit their intent.
+     */
+    private function applyArchivedFilter($query)
+    {
+        $includeArchived = (string) request()->string('include_archived', 'false');
+        if ($includeArchived === 'only') {
+            $query->onlyTrashed();
+        } elseif ($includeArchived === 'true') {
+            $query->withTrashed();
+        } else {
+            $query->whereNull('projects.deleted_at');
+        }
+
+        return $query;
     }
 
     /**

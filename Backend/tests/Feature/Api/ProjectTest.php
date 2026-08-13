@@ -3,10 +3,12 @@
 namespace Tests\Feature\Api;
 
 use App\Jobs\GenerateBudgetSuggestionsJob;
+use App\Jobs\GenerateKpiSuggestionsJob;
 use App\Jobs\GenerateRiskSuggestionsJob;
-use App\Models\User;
+use App\Models\Activity;
 use App\Models\Organisation;
 use App\Models\Project;
+use App\Models\User;
 use Illuminate\Support\Facades\Queue;
 use Laravel\Sanctum\Sanctum;
 use Tests\TestCase;
@@ -14,6 +16,7 @@ use Tests\TestCase;
 class ProjectTest extends TestCase
 {
     private User $user;
+
     private Organisation $organisation;
 
     protected function setUp(): void
@@ -60,12 +63,12 @@ class ProjectTest extends TestCase
     {
         Sanctum::actingAs($this->user, ['*']);
         $response = $this->postJson('/api/v1/projects', [
-                'name' => 'Water Project 2025',
-                'description' => 'Provide clean water',
-                'budget_total' => 50000,
-                'start_date' => '2025-06-01',
-                'end_date' => '2026-06-01',
-            ]);
+            'name' => 'Water Project 2025',
+            'description' => 'Provide clean water',
+            'budget_total' => 50000,
+            'start_date' => '2025-06-01',
+            'end_date' => '2026-06-01',
+        ]);
 
         $response->assertStatus(201)
             ->assertJsonStructure([
@@ -135,7 +138,7 @@ class ProjectTest extends TestCase
         // KPIs are deliberately NOT suggested at project creation — see
         // ProjectController::store() — so GenerateKpiSuggestionsJob (kept in
         // the codebase, just unwired) must never be dispatched here.
-        Queue::assertNotPushed(\App\Jobs\GenerateKpiSuggestionsJob::class);
+        Queue::assertNotPushed(GenerateKpiSuggestionsJob::class);
     }
 
     /**
@@ -160,19 +163,25 @@ class ProjectTest extends TestCase
     }
 
     /**
-     * Test can update project
+     * Test can update project (non-régression : se_manager garde l'accès
+     * complet au budget/aux dates — Plan §2.3).
      */
     public function test_can_update_project(): void
     {
+        $seManager = User::factory()->create([
+            'org_id' => $this->organisation->id,
+            'role' => 'se_manager',
+        ]);
+
         $project = Project::factory()->create([
             'org_id' => $this->organisation->id,
         ]);
 
-        Sanctum::actingAs($this->user, ['*']);
+        Sanctum::actingAs($seManager, ['*']);
         $response = $this->putJson("/api/v1/projects/{$project->id}", [
-                'name' => 'Updated Project Name',
-                'budget_total' => 75000,
-            ]);
+            'name' => 'Updated Project Name',
+            'budget_total' => 75000,
+        ]);
 
         $response->assertStatus(200);
 
@@ -180,6 +189,35 @@ class ProjectTest extends TestCase
             'id' => $project->id,
             'name' => 'Updated Project Name',
             'budget_total' => 75000,
+        ]);
+    }
+
+    /**
+     * Plan §2.3 — le Coordinateur garde l'édition globale (name/description/
+     * status) mais les clés budget_total/start_date/end_date sont retirées
+     * silencieusement de son payload : elles restent la prérogative du
+     * Responsable S&E / super_admin.
+     */
+    public function test_coordinator_cannot_update_budget_or_dates(): void
+    {
+        $project = Project::factory()->create([
+            'org_id' => $this->organisation->id,
+            'budget_total' => 50000,
+            'start_date' => '2025-01-01 00:00:00',
+        ]);
+
+        Sanctum::actingAs($this->user, ['*']);
+        $this->putJson("/api/v1/projects/{$project->id}", [
+            'name' => 'Renamed By Coordinator',
+            'budget_total' => 75000,
+            'start_date' => '2024-01-01',
+        ])->assertStatus(200);
+
+        $this->assertDatabaseHas('projects', [
+            'id' => $project->id,
+            'name' => 'Renamed By Coordinator',
+            'budget_total' => 50000,
+            'start_date' => '2025-01-01 00:00:00',
         ]);
     }
 
@@ -229,13 +267,15 @@ class ProjectTest extends TestCase
     }
 
     /**
-     * Test can delete project
+     * Test can delete project (Plan §2.1 — un projet qui a des activités/
+     * dépenses est archivé en soft-delete, comportement historique conservé).
      */
     public function test_can_delete_project(): void
     {
         $project = Project::factory()->create([
             'org_id' => $this->organisation->id,
         ]);
+        Activity::factory()->create(['project_id' => $project->id]);
 
         Sanctum::actingAs($this->user, ['*']);
         $response = $this->deleteJson("/api/v1/projects/{$project->id}");
@@ -245,6 +285,26 @@ class ProjectTest extends TestCase
         $this->assertSoftDeleted('projects', [
             'id' => $project->id,
         ]);
+    }
+
+    /**
+     * Plan §2.1 — cas inverse : un projet sans aucune activité ni dépense
+     * est supprimé définitivement (forceDelete), comportement nouveau listé
+     * comme "toléré" par la demande.
+     */
+    public function test_deleting_empty_project_is_permanent(): void
+    {
+        $project = Project::factory()->create([
+            'org_id' => $this->organisation->id,
+        ]);
+
+        Sanctum::actingAs($this->user, ['*']);
+        $response = $this->deleteJson("/api/v1/projects/{$project->id}");
+
+        $response->assertStatus(200)
+            ->assertJson(['deleted_permanently' => true]);
+
+        $this->assertDatabaseMissing('projects', ['id' => $project->id]);
     }
 
     /**

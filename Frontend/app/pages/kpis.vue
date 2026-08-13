@@ -9,11 +9,16 @@
     </div>
 
     <!-- Project selector -->
-    <div class="flex items-center gap-3">
-      <label class="text-xs font-semibold text-on-surface">Projet</label>
-      <select v-model="selectedProjectId" class="input-field w-auto min-w-[260px]" style="padding-top:8px;padding-bottom:8px" @change="load">
-        <option v-for="p in projects" :key="p.id" :value="p.id">{{ p.name }}</option>
-      </select>
+    <div class="flex items-center justify-between gap-3 flex-wrap">
+      <div class="flex items-center gap-3">
+        <label class="text-xs font-semibold text-on-surface">Projet</label>
+        <select v-model="selectedProjectId" class="input-field w-auto min-w-[260px]" style="padding-top:8px;padding-bottom:8px" @change="load">
+          <option v-for="p in projects" :key="p.id" :value="p.id">{{ p.name }}</option>
+        </select>
+      </div>
+      <button v-if="isManager && selectedProjectId" class="btn-secondary" style="padding:6px 14px;font-size:12px" @click="openCreateKpi">
+        + Nouveau KPI
+      </button>
     </div>
 
     <!-- Chart widgets — scoped to the selected project only -->
@@ -79,12 +84,13 @@
       </div>
     </div>
 
-    <!-- KPI Gauges — no creation, no manual value entry: each KPI is fully
-         automatic (see KPI::syncFromBudget()/syncFromActivities()), so
-         there is nothing here to type into a form, only to read. -->
+    <!-- KPI Gauges — the two aggregate types ('financial'/'activity') stay
+         fully automatic (KPI::syncFromBudget()/syncFromActivities()); only
+         'project'-type KPIs (created via "+ Nouveau KPI" above) accept a
+         manual target/measures. -->
     <div v-if="loading" class="text-sm" style="color:#8a9099">Chargement...</div>
     <div v-else-if="!kpis.length" class="text-sm" style="color:#8a9099">
-      Aucun KPI pour ce projet pour l'instant — ils apparaissent automatiquement dès la première ligne budgétaire ou la première activité créée.
+      Aucun KPI pour ce projet pour l'instant — les indicateurs financiers/activités apparaissent automatiquement dès la première ligne budgétaire ou la première activité créée, ou créez un indicateur personnalisé avec "+ Nouveau KPI".
     </div>
     <div v-else class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-5">
       <div
@@ -101,7 +107,14 @@
         />
         <div class="flex items-center justify-between px-1">
           <span class="badge text-[10px]" :class="kpi.is_on_track ? 'badge-success' : 'badge-warning'">{{ kpi.is_on_track ? 'Sur la bonne voie' : 'À risque' }}</span>
-          <button class="text-xs font-semibold" style="color:#4a8fa8" @click="openHistory(kpi)">Historique</button>
+          <div class="flex items-center gap-3">
+            <button
+              v-if="kpi.type === 'project' && isManager"
+              class="text-xs font-semibold" style="color:#16215a"
+              @click="openAddMeasure(kpi)"
+            >Ajouter une mesure</button>
+            <button class="text-xs font-semibold" style="color:#4a8fa8" @click="openHistory(kpi)">Historique</button>
+          </div>
         </div>
 
         <!-- Tendance (sparkline) -->
@@ -128,6 +141,60 @@
       </div>
     </div>
 
+    <!-- Modal "Nouveau KPI" — indicateur personnalisé (type 'project'), le
+         seul type que l'utilisateur saisit à la main (financial/activity
+         restent auto-gérés par KPI::syncFromBudget()/syncFromActivities()). -->
+    <div v-if="createKpiOpen" class="quick-modal-backdrop" @click="createKpiOpen = false">
+      <div class="quick-modal card" @click.stop>
+        <h3 class="font-display font-semibold text-sm mb-4" style="color:#16215a">Nouveau KPI</h3>
+
+        <div class="space-y-3">
+          <div>
+            <label class="block text-xs font-semibold text-on-surface mb-1.5">Nom</label>
+            <input v-model="createKpiForm.name" class="input-field" placeholder="ex: Points d'eau réhabilités" />
+          </div>
+          <div>
+            <label class="block text-xs font-semibold text-on-surface mb-1.5">Description (optionnel)</label>
+            <textarea v-model="createKpiForm.description" class="input-field" rows="2"></textarea>
+          </div>
+          <div class="flex gap-3">
+            <div class="flex-1">
+              <label class="block text-xs font-semibold text-on-surface mb-1.5">Valeur cible</label>
+              <input v-model.number="createKpiForm.target_value" type="number" min="0" class="input-field" />
+            </div>
+            <div class="flex-1">
+              <label class="block text-xs font-semibold text-on-surface mb-1.5">Valeur de référence (optionnel)</label>
+              <input v-model.number="createKpiForm.baseline" type="number" min="0" class="input-field" />
+            </div>
+          </div>
+          <div class="flex gap-3">
+            <div class="flex-1">
+              <label class="block text-xs font-semibold text-on-surface mb-1.5">Unité</label>
+              <input v-model="createKpiForm.unit" class="input-field" placeholder="ex: points d'eau, bénéficiaires..." />
+            </div>
+            <div class="flex-1">
+              <label class="block text-xs font-semibold text-on-surface mb-1.5">Fréquence de suivi</label>
+              <select v-model="createKpiForm.frequency" class="input-field">
+                <option value="daily">Quotidienne</option>
+                <option value="weekly">Hebdomadaire</option>
+                <option value="monthly">Mensuelle</option>
+                <option value="quarterly">Trimestrielle</option>
+                <option value="yearly">Annuelle</option>
+              </select>
+            </div>
+          </div>
+
+          <p v-if="createKpiError" class="text-xs font-medium" style="color:#ba1a1a">{{ createKpiError }}</p>
+          <div class="flex gap-2 mt-2">
+            <button class="btn-primary" :disabled="savingKpi" @click="saveCreateKpi">
+              {{ savingKpi ? 'Création...' : 'Créer' }}
+            </button>
+            <button class="btn-secondary" @click="createKpiOpen = false">Annuler</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
     <!-- History modal -->
     <div v-if="historyKpi" class="quick-modal-backdrop" @click="historyKpi = null">
       <div class="quick-modal card" @click.stop>
@@ -138,6 +205,19 @@
         <div v-else-if="!historyMeasures.length" class="text-xs" style="color:#8a9099">Aucune mesure enregistrée pour cet indicateur.</div>
         <template v-else>
           <LineChartWidget title="Valeurs mesurées" :labels="historyChartLabels" :data="historyChartData" :height="140" />
+          <!-- §5.3 — désagrégation : graphique empilé par dimension, affiché
+               seulement si au moins une mesure de cet indicateur a une
+               ventilation (sinon le comportement actuel est inchangé). -->
+          <div v-for="dim in historyDimensions" :key="dim.dimension" class="mt-4">
+            <BarChartWidget
+              :title="`Désagrégation par ${dimensionLabel(dim.dimension)}`"
+              :labels="historyChartLabels"
+              :datasets="dimensionDatasets(dim)"
+              :height="140"
+              stacked
+              show-legend
+            />
+          </div>
           <div class="space-y-1.5 mt-3" style="max-height:200px;overflow-y:auto">
             <div v-for="m in [...historyMeasures].reverse()" :key="m.id" class="flex items-center justify-between text-xs py-1.5" style="border-bottom:1px solid #e7e8ea">
               <span style="color:#8a9099">{{ formatDate(m.collected_at) }}</span>
@@ -151,6 +231,53 @@
 
         <div class="flex justify-end mt-4">
           <button class="btn-secondary" @click="historyKpi = null">Fermer</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- §5.3 — modal "Ajouter une mesure" (KPI project uniquement) avec
+         ventilation optionnelle par dimension -->
+    <div v-if="measureKpi" class="quick-modal-backdrop" @click="measureKpi = null">
+      <div class="quick-modal card" @click.stop>
+        <h3 class="font-display font-semibold text-sm mb-1" style="color:#16215a">Ajouter une mesure — {{ measureKpi.name }}</h3>
+        <p class="text-xs mb-4" style="color:#8a9099">La valeur s'ajoute à la valeur courante (cumul).</p>
+
+        <div class="space-y-3">
+          <div>
+            <label class="block text-xs font-semibold text-on-surface mb-1.5">Valeur ({{ measureKpi.unit }})</label>
+            <input v-model.number="measureForm.value" type="number" min="0" class="input-field" />
+          </div>
+          <div>
+            <label class="block text-xs font-semibold text-on-surface mb-1.5">Date de mesure</label>
+            <input v-model="measureForm.collected_at" type="date" class="input-field" />
+          </div>
+          <div>
+            <label class="block text-xs font-semibold text-on-surface mb-1.5">Notes (optionnel)</label>
+            <textarea v-model="measureForm.notes" class="input-field" rows="2" placeholder="Comptage terrain, source…"></textarea>
+          </div>
+
+          <!-- Ventilation optionnelle -->
+          <div>
+            <div class="flex items-center justify-between mb-1.5">
+              <label class="text-xs font-semibold text-on-surface">Désagrégation (optionnel)</label>
+              <button class="text-xs font-semibold" style="color:#4a8fa8" @click="addBreakdownRow">+ Ajouter une ligne</button>
+            </div>
+            <p class="text-xs mb-2" style="color:#8a9099">Genre, tranche d'âge, région… la somme peut différer du total saisi.</p>
+            <div v-for="(row, i) in measureForm.breakdowns" :key="i" class="flex items-center gap-2 mb-2">
+              <input v-model="row.dimension" class="input-field w-[30%]" placeholder="Dimension" />
+              <input v-model="row.breakdown_key" class="input-field w-[35%]" placeholder="Clé (ex. Femmes)" />
+              <input v-model.number="row.value" type="number" min="0" class="input-field w-[20%]" placeholder="Valeur" />
+              <button class="text-xs font-semibold flex-shrink-0" style="color:#ba1a1a" @click="measureForm.breakdowns.splice(i, 1)">✕</button>
+            </div>
+          </div>
+
+          <p v-if="measureError" class="text-xs font-medium" style="color:#ba1a1a">{{ measureError }}</p>
+          <div class="flex gap-2 mt-2">
+            <button class="btn-primary" :disabled="savingMeasure" @click="saveMeasure">
+              {{ savingMeasure ? 'Enregistrement...' : 'Enregistrer' }}
+            </button>
+            <button class="btn-secondary" @click="measureKpi = null">Annuler</button>
+          </div>
         </div>
       </div>
     </div>
@@ -169,6 +296,11 @@ const projects = ref([])
 const selectedProjectId = ref(null)
 const kpis = ref([])
 const loading = ref(true)
+
+const { currentUser } = useAuth()
+// Matches KPIPolicy::addMeasure — la saisie manuelle de mesure (et donc sa
+// ventilation) est réservée à coordinator/se_manager/super_admin.
+const isManager = computed(() => ['coordinator', 'se_manager', 'super_admin'].includes(currentUser.value?.role))
 
 const formatNumber = (v) => Number(v ?? 0).toLocaleString('fr-FR', { maximumFractionDigits: 2 })
 
@@ -285,6 +417,128 @@ const openHistory = async (kpi) => {
 
 const historyChartLabels = computed(() => historyMeasures.value.map((m) => formatDate(m.collected_at)))
 const historyChartData = computed(() => historyMeasures.value.map((m) => Number(m.value)))
+
+// §5.3 — graphique empilé de désagrégation dans le modal historique, affiché
+// seulement si au moins une mesure porte des breakdowns.
+const breakdownPalette = ['#16215a', '#4a8fa8', '#2e7d32', '#e08a3c', '#ba1a1a', '#c9963a']
+const historyDimensions = computed(() => {
+  const byDimension = new Map()
+  for (const m of historyMeasures.value) {
+    for (const b of m.breakdowns || []) {
+      if (!byDimension.has(b.dimension)) byDimension.set(b.dimension, new Set())
+      byDimension.get(b.dimension).add(b.breakdown_key)
+    }
+  }
+  return [...byDimension.entries()].map(([dimension, keys]) => ({ dimension, keys: [...keys] }))
+})
+const dimensionDatasets = (dim) => dim.keys.map((key, i) => ({
+  label: key,
+  color: breakdownPalette[i % breakdownPalette.length],
+  data: historyMeasures.value.map((m) => {
+    const found = (m.breakdowns || []).find((b) => b.dimension === dim.dimension && b.breakdown_key === key)
+    return found ? Number(found.value) : 0
+  }),
+}))
+const dimensionLabel = (dimension) => ({
+  gender: 'genre',
+  age_group: "tranche d'âge",
+  region: 'région',
+}[dimension] || dimension)
+
+// ── Modal "Nouveau KPI" ──────────────────────────────────────────────────
+const createKpiOpen = ref(false)
+const savingKpi = ref(false)
+const createKpiError = ref('')
+const createKpiForm = reactive({ name: '', description: '', target_value: null, baseline: null, unit: '', frequency: 'monthly' })
+
+const openCreateKpi = () => {
+  createKpiForm.name = ''
+  createKpiForm.description = ''
+  createKpiForm.target_value = null
+  createKpiForm.baseline = null
+  createKpiForm.unit = ''
+  createKpiForm.frequency = 'monthly'
+  createKpiError.value = ''
+  createKpiOpen.value = true
+}
+
+const saveCreateKpi = async () => {
+  savingKpi.value = true
+  createKpiError.value = ''
+  try {
+    await apiFetch(`/v1/projects/${selectedProjectId.value}/kpis`, {
+      method: 'POST',
+      body: {
+        type: 'project',
+        name: createKpiForm.name,
+        description: createKpiForm.description || undefined,
+        target_value: createKpiForm.target_value,
+        baseline: createKpiForm.baseline ?? undefined,
+        unit: createKpiForm.unit,
+        frequency: createKpiForm.frequency,
+      },
+    })
+    createKpiOpen.value = false
+    await load()
+  } catch (error) {
+    createKpiError.value = error?.data?.message || 'Vérifiez les champs du formulaire.'
+  } finally {
+    savingKpi.value = false
+  }
+}
+
+// ── Modal "Ajouter une mesure" (avec désagrégation optionnelle) ─────────
+const measureKpi = ref(null)
+const savingMeasure = ref(false)
+const measureError = ref('')
+const measureForm = reactive({ value: null, collected_at: '', notes: '', breakdowns: [] })
+
+const openAddMeasure = (kpi) => {
+  measureKpi.value = kpi
+  measureForm.value = null
+  measureForm.collected_at = new Date().toISOString().slice(0, 10)
+  measureForm.notes = ''
+  measureForm.breakdowns = []
+  measureError.value = ''
+}
+
+const addBreakdownRow = () => {
+  measureForm.breakdowns.push({ dimension: '', breakdown_key: '', value: null })
+}
+
+const saveMeasure = async () => {
+  savingMeasure.value = true
+  measureError.value = ''
+  try {
+    const res = await apiFetch(`/v1/projects/${selectedProjectId.value}/kpis/${measureKpi.value.id}/measures`, {
+      method: 'POST',
+      body: {
+        value: measureForm.value,
+        collected_at: measureForm.collected_at,
+        notes: measureForm.notes || undefined,
+      },
+    })
+    const measureId = res.data?.measure?.id
+
+    const breakdowns = measureForm.breakdowns
+      .filter((b) => b.dimension && b.breakdown_key && b.value !== null && b.value !== '')
+      .map((b) => ({ dimension: b.dimension, breakdown_key: b.breakdown_key, value: Number(b.value) }))
+
+    if (measureId && breakdowns.length) {
+      await apiFetch(`/v1/projects/${selectedProjectId.value}/kpis/${measureKpi.value.id}/measures/${measureId}/breakdowns`, {
+        method: 'POST',
+        body: { breakdowns },
+      })
+    }
+
+    measureKpi.value = null
+    await load()
+  } catch (error) {
+    measureError.value = error?.data?.message || 'Vérifiez les champs du formulaire.'
+  } finally {
+    savingMeasure.value = false
+  }
+}
 
 // ── Widget "Évolution d'un KPI" (dropdown de sélection, haut de page) ──────
 const trendKpiId = ref(null)

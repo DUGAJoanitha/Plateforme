@@ -30,4 +30,15 @@ class ProjectPolicy
     {
         return in_array($user->role, ['coordinator', 'super_admin'], true);
     }
+
+    /**
+     * Plan §2.1 — restauration d'un projet archivé. Volontairement la plus
+     * restrictive des policies projet : seule la restauration d'un projet
+     * (avec tout son historique) mérite le super_admin uniquement — elle
+     * n'affecte aucune capacité existante des autres rôles.
+     */
+    public function restore(User $user, Project $project): bool
+    {
+        return $user->role === 'super_admin';
+    }
 }

@@ -38,7 +38,7 @@
     <p v-if="reportError" class="text-xs font-medium" style="color:#ba1a1a">{{ reportError }}</p>
 
     <!-- Bento Grid Stats -->
-    <div class="grid grid-cols-1 md:grid-cols-3 gap-6">
+    <div class="grid grid-cols-1 md:grid-cols-4 gap-6">
       <div class="card flex flex-col justify-between h-32">
         <div class="flex items-start justify-between">
           <span class="font-mono-label text-xs" style="color:#8a9099">BUDGET TOTAL</span>
@@ -77,6 +77,53 @@
             </div>
             <span class="font-mono-label text-xs tabular-nums" style="color:#8a9099">{{ Math.round(summary.consumption_percentage || 0) }}%</span>
           </div>
+        </div>
+      </div>
+      <!-- Plan §B.4 — "Fonds engagés" (soumis, pas encore décaissés), distinct
+           de DÉPENSÉ (validé) et de RESTANT (allocated - spent uniquement). -->
+      <div class="card flex flex-col justify-between h-32">
+        <div class="flex items-start justify-between">
+          <span class="font-mono-label text-xs" style="color:#8a9099">ENGAGÉ</span>
+          <span class="stat-icon-chip" style="background:rgba(201,138,44,0.12);color:#c98a2c"><LucideIcon name="Clock" class="w-4 h-4" /></span>
+        </div>
+        <div>
+          <div class="font-display text-3xl font-bold" style="color:#16215a">{{ formatMoney(summary.total_committed) }}</div>
+          <p class="text-xs mt-1" style="color:#8a9099">
+            Disponible réel : {{ formatMoney(summary.remaining_after_commitments) }}
+          </p>
+        </div>
+      </div>
+    </div>
+
+    <!-- Plan §B.5 — indicateurs S&E hybrides (finance × avancement physique). -->
+    <div v-if="selectedProjectId && indicators" class="card">
+      <h2 class="font-display font-semibold text-sm text-on-surface mb-4">Indicateurs S&E</h2>
+      <div class="grid grid-cols-2 md:grid-cols-4 gap-4">
+        <div>
+          <p class="font-mono-label text-[10px]" style="color:#8a9099">TEF (EXÉCUTION FINANCIÈRE)</p>
+          <p class="font-display text-xl font-bold" style="color:#16215a">{{ indicators.tef_percent }}%</p>
+        </div>
+        <div>
+          <p class="font-mono-label text-[10px]" style="color:#8a9099">TEB (ENGAGEMENT BUDGÉTAIRE)</p>
+          <p class="font-display text-xl font-bold" style="color:#16215a">{{ indicators.teb_percent }}%</p>
+        </div>
+        <div>
+          <p class="font-mono-label text-[10px]" style="color:#8a9099">TEP (EXÉCUTION PHYSIQUE)</p>
+          <p class="font-display text-xl font-bold" style="color:#16215a">{{ indicators.tep_percent }}%</p>
+          <p class="text-[10px]" style="color:#8a9099">{{ indicators.completed_activities }}/{{ indicators.total_activities }} activités</p>
+        </div>
+        <div>
+          <p class="font-mono-label text-[10px]" style="color:#8a9099">IPC (PERFORMANCE COÛTS)</p>
+          <p class="font-display text-xl font-bold" :style="ipcColor(indicators.ipc_status)">
+            {{ indicators.ipc ?? '—' }}
+            <span class="badge text-[9px] ml-1" :class="ipcBadge(indicators.ipc_status)">{{ ipcStatusLabel(indicators.ipc_status) }}</span>
+          </p>
+        </div>
+        <div class="col-span-2 md:col-span-4 flex items-center gap-4 text-xs" style="color:#8a9099">
+          <span>Burn rate mensuel : <strong style="color:#16215a">{{ formatMoney(indicators.burn_rate_monthly) }}</strong> / mois ({{ indicators.months_elapsed }} mois écoulés)</span>
+          <span v-if="indicators.months_remaining_before_exhaustion !== null">
+            · Épuisement du budget dans <strong style="color:#16215a">{{ indicators.months_remaining_before_exhaustion }}</strong> mois au rythme actuel
+          </span>
         </div>
       </div>
     </div>
@@ -265,6 +312,10 @@
           <label class="block text-xs font-semibold text-on-surface mb-1.5">Montant alloué (FCFA)</label>
           <input v-model.number="form.allocated" type="number" step="25" class="input-field" />
         </div>
+        <div>
+          <label class="block text-xs font-semibold text-on-surface mb-1.5">Code comptable (optionnel)</label>
+          <input v-model="form.account_code" class="input-field" placeholder="ex: 601000" maxlength="20" />
+        </div>
       </div>
       <p v-if="formError" class="text-xs font-medium" style="color:#ba1a1a">{{ formError }}</p>
       <div class="flex gap-2">
@@ -288,15 +339,16 @@
               <th class="table-header px-6 py-4">Dépensé</th>
               <th class="table-header px-6 py-4">Solde</th>
               <th class="table-header px-6 py-4">Consommation</th>
+              <th class="table-header px-6 py-4">Blocage</th>
               <th class="table-header px-6 py-4"></th>
             </tr>
           </thead>
           <tbody>
             <tr v-if="loading">
-              <td class="px-6 py-4 text-sm" colspan="6" style="color:#8a9099">Chargement...</td>
+              <td class="px-6 py-4 text-sm" colspan="7" style="color:#8a9099">Chargement...</td>
             </tr>
             <tr v-else-if="!budgets.length">
-              <td class="px-6 py-4 text-sm" colspan="6" style="color:#8a9099">Aucune ligne budgétaire pour ce projet.</td>
+              <td class="px-6 py-4 text-sm" colspan="7" style="color:#8a9099">Aucune ligne budgétaire pour ce projet.</td>
             </tr>
             <tr
               v-for="budget in budgets"
@@ -306,7 +358,10 @@
               class="table-row"
               :style="highlightBudgetLineId === budget.id ? 'background:rgba(136,69,49,0.08)' : ''"
             >
-              <td class="px-6 py-4 font-semibold text-sm" style="color:#16215a">{{ budget.category }}</td>
+              <td class="px-6 py-4 font-semibold text-sm" style="color:#16215a">
+                {{ budget.category }}
+                <span v-if="budget.account_code" class="font-mono-label text-[10px] block" style="color:#8a9099;font-weight:400">{{ budget.account_code }}</span>
+              </td>
               <td class="px-6 py-4 font-mono-label text-sm tabular-nums" style="color:#16215a">{{ formatMoney(budget.allocated) }}</td>
               <td class="px-6 py-4 font-mono-label text-sm tabular-nums" style="color:#16215a">{{ formatMoney(budget.spent) }}</td>
               <td class="px-6 py-4 font-mono-label text-sm tabular-nums" style="color:#16215a">{{ formatMoney(budget.balance) }}</td>
@@ -316,8 +371,25 @@
                   <span v-if="budget.overrun_percentage > 0" class="font-mono-label text-[10px]" style="color:#ba1a1a">Dépassement budgétaire détecté (+{{ budget.overrun_percentage }}%)</span>
                 </div>
               </td>
+              <!-- Plan §6.3 — bascule du blocage budgétaire (enforce_hard_cap) -->
+              <td class="px-6 py-4">
+                <label v-if="canManageBudgetLines" class="flex items-center gap-2 cursor-pointer">
+                  <input type="checkbox" style="accent-color:#16215a" :checked="budget.enforce_hard_cap" :disabled="togglingCapId === budget.id" @change="toggleHardCap(budget, $event.target.checked)" />
+                  <span class="text-xs" :style="budget.enforce_hard_cap ? 'color:#16215a;font-weight:600' : 'color:#8a9099'">
+                    {{ budget.enforce_hard_cap ? 'Bloqué' : 'Libre' }}
+                  </span>
+                </label>
+                <span v-else class="badge text-xs" :class="budget.enforce_hard_cap ? 'badge-error' : 'badge-neutral'">
+                  {{ budget.enforce_hard_cap ? 'Bloqué' : 'Libre' }}
+                </span>
+              </td>
               <td class="px-6 py-4 text-right">
-                <AIAssistantButton v-if="!isPartner" context-type="budget" :context-id="budget.id" label="Analyser cet écart" />
+                <div class="flex items-center justify-end gap-3">
+                  <button v-if="canManageBudgetLines" class="text-xs font-semibold hover:underline" style="color:#16215a" @click="openReallocation(budget)">
+                    Réallouer
+                  </button>
+                  <AIAssistantButton v-if="!isPartner" context-type="budget" :context-id="budget.id" label="Analyser cet écart" />
+                </div>
               </td>
             </tr>
           </tbody>
@@ -349,13 +421,45 @@
           <label class="block text-xs font-semibold text-on-surface mb-1.5">Montant (FCFA)</label>
           <input v-model.number="expenseForm.amount" type="number" step="25" class="input-field" />
         </div>
+        <!-- Plan §6.1 — activité optionnelle liée à la dépense. -->
+        <div>
+          <label class="block text-xs font-semibold text-on-surface mb-1.5">Activité liée (optionnel)</label>
+          <select v-model="expenseForm.activity_id" class="input-field">
+            <option :value="null">Aucune activité</option>
+            <option v-for="a in activities" :key="a.id" :value="a.id">{{ a.name }}</option>
+          </select>
+        </div>
+        <div>
+          <!-- Plan §B.7 — devise de paiement, omise = devise du projet. -->
+          <label class="block text-xs font-semibold text-on-surface mb-1.5">Devise (optionnel)</label>
+          <select v-model="expenseForm.currency" class="input-field">
+            <option value="">Devise du projet ({{ selectedProject?.reference_currency || 'XOF' }})</option>
+            <option v-for="c in currencyOptions" :key="c" :value="c">{{ c }}</option>
+          </select>
+        </div>
+        <div>
+          <!-- Plan §B.8 — journal (caisse/banque) de paiement. -->
+          <label class="block text-xs font-semibold text-on-surface mb-1.5">Journal de trésorerie (optionnel)</label>
+          <select v-model="expenseForm.journal_id" class="input-field">
+            <option :value="null">Aucun</option>
+            <option v-for="j in journals" :key="j.id" :value="j.id">{{ j.name }} ({{ j.currency }})</option>
+          </select>
+        </div>
         <div class="md:col-span-2">
           <label class="block text-xs font-semibold text-on-surface mb-1.5">Description</label>
           <textarea v-model="expenseForm.description" class="input-field" rows="2" placeholder="Motif de la dépense..."></textarea>
         </div>
+        <!-- Plan §6.2 — pièces jointes multiples (en complément du justificatif). -->
         <div class="md:col-span-2">
-          <label class="block text-xs font-semibold text-on-surface mb-1.5">Justificatif (PDF, image, Excel)</label>
+          <label class="block text-xs font-semibold text-on-surface mb-1.5">Justificatif principal (PDF, image, Excel)</label>
           <input type="file" accept=".pdf,.jpg,.jpeg,.png,.xlsx" class="input-field" @change="onProofFileChange" />
+        </div>
+        <div class="md:col-span-2">
+          <label class="block text-xs font-semibold text-on-surface mb-1.5">Pièces jointes supplémentaires (optionnel)</label>
+          <input type="file" accept=".pdf,.jpg,.jpeg,.png,.xlsx" multiple class="input-field" @change="onProofFilesChange" />
+          <p v-if="expenseProofFiles.length" class="text-[11px] mt-1 font-medium" style="color:#16215a">
+            {{ expenseProofFiles.length }} fichier(s) sélectionné(s) : {{ expenseProofFiles.map(f => f.name).join(', ') }}
+          </p>
         </div>
       </div>
       <p v-if="expenseFormError" class="text-xs font-medium" style="color:#ba1a1a">{{ expenseFormError }}</p>
@@ -401,9 +505,14 @@
               <td class="px-6 py-3 text-xs" style="color:#8a9099">{{ formatDate(e.created_at) }}</td>
               <td class="px-6 py-3">
                 <p class="text-sm font-semibold" :style="e.description ? 'color:#16215a' : 'color:#c7cbd1;font-style:italic'">{{ e.description || 'Détails réservés au comptable' }}</p>
-                <p class="font-mono-label text-xs mt-0.5" style="color:#8a9099">{{ e.budget_line?.category }}</p>
+                <p class="font-mono-label text-xs mt-0.5" style="color:#8a9099">
+                  {{ e.budget_line?.category }}{{ e.activity?.name ? ` · ${e.activity.name}` : '' }}{{ (e.attachments?.length || 0) > 0 ? ` · ${e.attachments.length} pièce(s) jointe(s)` : '' }}
+                </p>
               </td>
-              <td class="px-6 py-3 font-mono-label text-sm tabular-nums" style="color:#16215a">{{ formatMoney(e.amount) }}</td>
+              <td class="px-6 py-3 font-mono-label text-sm tabular-nums" style="color:#16215a">
+                {{ formatMoney(e.amount) }}
+                <span v-if="e.currency" class="badge badge-neutral text-[9px] ml-1">{{ e.currency }}</span>
+              </td>
               <td class="px-6 py-3 text-center">
                 <LucideIcon :name="e.has_proof ? 'FileCheck2' : 'FileX2'" class="w-4 h-4 mx-auto" :style="e.has_proof ? 'color:#4a8fa8' : 'color:#c7cbd1'" />
               </td>
@@ -415,13 +524,243 @@
                 </div>
               </td>
               <td class="px-6 py-3">
-                <div v-if="isAccountant && e.status === 'pending'" class="flex items-center gap-2 flex-shrink-0">
+                <!-- Plan §B.7 — une dépense en devise étrangère sans taux
+                     confirmé exige que le comptable en fixe un pour valider. -->
+                <div v-if="isAccountant && e.status === 'pending' && e.currency && !e.exchange_rate" class="flex flex-col gap-1.5">
+                  <label class="text-[10px] font-semibold" style="color:#8a9099">Taux de change ({{ e.currency }} → {{ selectedProject?.reference_currency || 'XOF' }})</label>
+                  <div class="flex items-center gap-2">
+                    <input v-model.number="exchangeRateInputs[e.id]" type="number" step="0.000001" min="0" class="input-field w-24" style="padding:4px 6px" placeholder="ex: 655.96" />
+                    <button class="btn-primary" style="padding:6px 14px;font-size:12px" :disabled="actingOnExpense === e.id || !exchangeRateInputs[e.id]" @click="validateExpense(e, exchangeRateInputs[e.id])">Valider avec ce taux</button>
+                    <button class="btn-secondary" style="padding:6px 14px;font-size:12px;color:#ba1a1a;border-color:#ba1a1a" :disabled="actingOnExpense === e.id" @click="openRejectPrompt(e)">Rejeter</button>
+                  </div>
+                </div>
+                <div v-else-if="isAccountant && e.status === 'pending'" class="flex items-center gap-2 flex-shrink-0">
                   <button class="btn-primary" style="padding:6px 14px;font-size:12px" :disabled="actingOnExpense === e.id" @click="validateExpense(e)">Approuver</button>
                   <button class="btn-secondary" style="padding:6px 14px;font-size:12px;color:#ba1a1a;border-color:#ba1a1a" :disabled="actingOnExpense === e.id" @click="openRejectPrompt(e)">Rejeter</button>
                 </div>
                 <span v-else-if="e.status === 'validated'" class="text-xs italic" style="color:#8a9099">Approuvé par {{ e.validator?.name || '—' }}</span>
                 <span v-else-if="e.status === 'rejected'" class="text-xs italic" style="color:#8a9099">Rejeté par {{ e.validator?.name || '—' }}</span>
                 <span v-else class="text-xs" style="color:#c7cbd1">—</span>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <!-- Plan §6.3 — circuit de réallocation budgétaire (gestionnaires :
+         coordonnateur / responsable S&E / super admin). -->
+    <div v-if="!isPartner && canManageBudgetLines && selectedProjectId" class="table-container">
+      <div class="p-6 flex items-center justify-between flex-wrap gap-3" style="border-bottom:1px solid #e7e8ea">
+        <h3 class="font-display text-base font-bold" style="color:#16215a">Réallocations budgétaires</h3>
+        <button class="btn-secondary" style="padding:6px 14px;font-size:12px" :disabled="!budgets.length" @click="openReallocation(null)">
+          + Demander une réallocation
+        </button>
+      </div>
+      <div v-if="loadingReallocations" class="p-6 text-sm" style="color:#8a9099">Chargement...</div>
+      <div v-else-if="!reallocations.length" class="p-6 text-sm" style="color:#8a9099">
+        Aucune demande de réallocation.
+      </div>
+      <div v-else class="overflow-x-auto">
+        <table class="w-full text-left border-collapse">
+          <thead>
+            <tr>
+              <th class="table-header px-6 py-3">De → Vers</th>
+              <th class="table-header px-6 py-3">Montant</th>
+              <th class="table-header px-6 py-3">Motif</th>
+              <th class="table-header px-6 py-3">Demandé par</th>
+              <th class="table-header px-6 py-3">Statut</th>
+              <th class="table-header px-6 py-3">Actions</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="r in reallocations" :key="r.id" class="table-row">
+              <td class="px-6 py-3 text-sm" style="color:#16215a">
+                {{ r.from_budget_line?.category }} → {{ r.to_budget_line?.category }}
+              </td>
+              <td class="px-6 py-3 font-mono-label text-sm tabular-nums" style="color:#16215a">{{ formatMoney(r.amount) }}</td>
+              <td class="px-6 py-3 text-xs" style="color:#8a9099">{{ r.reason || '—' }}</td>
+              <td class="px-6 py-3 text-xs" style="color:#8a9099">{{ r.requester?.name || '—' }}</td>
+              <td class="px-6 py-3">
+                <span class="badge text-xs" :class="reallocationStatusBadge(r.status)">{{ reallocationStatusLabel(r.status) }}</span>
+              </td>
+              <td class="px-6 py-3">
+                <div v-if="r.status === 'pending'" class="flex items-center gap-2 flex-shrink-0">
+                  <button class="btn-primary" style="padding:6px 14px;font-size:12px" :disabled="actingOnReallocation === r.id" @click="decideReallocation(r, 'approve')">Approuver</button>
+                  <button class="btn-secondary" style="padding:6px 14px;font-size:12px;color:#ba1a1a;border-color:#ba1a1a" :disabled="actingOnReallocation === r.id" @click="decideReallocation(r, 'reject')">Rejeter</button>
+                </div>
+                <span v-else-if="r.approver" class="text-xs italic" style="color:#8a9099">Par {{ r.approver.name }}</span>
+                <span v-else class="text-xs" style="color:#c7cbd1">—</span>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <!-- Plan §B.6 — bailleurs multiples & tranches de financement. Lecture
+         ouverte au Bailleur (scopée à son projet via authorizeProject) ;
+         gestion réservée aux gestionnaires (ProjectFunderPolicy). -->
+    <div v-if="selectedProjectId" class="table-container">
+      <div class="p-6 flex items-center justify-between flex-wrap gap-3" style="border-bottom:1px solid #e7e8ea">
+        <h3 class="font-display text-base font-bold" style="color:#16215a">Bailleurs & Plan de financement</h3>
+        <button v-if="canManageBudgetLines" class="btn-secondary" style="padding:6px 14px;font-size:12px" @click="openFunderForm">
+          + Ajouter un bailleur
+        </button>
+      </div>
+
+      <div v-if="canManageBudgetLines && funderFormOpen" class="p-6 space-y-3" style="border-bottom:1px solid #e7e8ea">
+        <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+          <div>
+            <label class="block text-xs font-semibold text-on-surface mb-1.5">Nom du bailleur</label>
+            <input v-model="funderForm.funder_name" class="input-field" placeholder="ex: Union Européenne" />
+          </div>
+          <div>
+            <label class="block text-xs font-semibold text-on-surface mb-1.5">Pays (optionnel)</label>
+            <input v-model="funderForm.funder_country" class="input-field" />
+          </div>
+          <div>
+            <label class="block text-xs font-semibold text-on-surface mb-1.5">Montant de la contribution (optionnel)</label>
+            <input v-model.number="funderForm.contribution_amount" type="number" class="input-field" />
+          </div>
+          <div>
+            <label class="block text-xs font-semibold text-on-surface mb-1.5">% de la contribution (optionnel)</label>
+            <input v-model.number="funderForm.contribution_percent" type="number" min="0" max="100" class="input-field" />
+          </div>
+        </div>
+        <p v-if="funderFormError" class="text-xs font-medium" style="color:#ba1a1a">{{ funderFormError }}</p>
+        <div class="flex gap-2">
+          <button class="btn-primary" :disabled="savingFunder" @click="addFunder">{{ savingFunder ? 'Enregistrement...' : 'Ajouter' }}</button>
+          <button class="btn-secondary" @click="funderFormOpen = false">Annuler</button>
+        </div>
+      </div>
+
+      <div v-if="!funders.length" class="p-6 text-sm" style="color:#8a9099">Aucun bailleur enregistré pour ce projet.</div>
+      <div v-else class="divide-y" style="border-color:#e7e8ea">
+        <div v-for="pf in funders" :key="pf.id" class="p-6">
+          <div class="flex items-center justify-between flex-wrap gap-3">
+            <div>
+              <p class="text-sm font-semibold" style="color:#16215a">{{ pf.funder?.name }}</p>
+              <p class="text-xs" style="color:#8a9099">
+                {{ pf.funder?.country || '—' }}
+                <span v-if="pf.contribution_amount"> · {{ formatMoney(pf.contribution_amount) }}</span>
+                <span v-if="pf.contribution_percent"> · {{ pf.contribution_percent }}%</span>
+                <span> · {{ formatMoney(pf.total_received) }} reçu(s) sur {{ (pf.tranches || []).length }} tranche(s)</span>
+              </p>
+            </div>
+            <div class="flex items-center gap-3">
+              <button class="text-xs font-semibold hover:underline" style="color:#16215a" @click="toggleFunderExpanded(pf)">
+                {{ expandedFunderId === pf.id ? 'Masquer les tranches' : 'Voir les tranches' }}
+              </button>
+              <button v-if="canManageBudgetLines" class="text-[10px] font-semibold hover:underline" style="color:#ba1a1a" @click="removeFunder(pf)">Retirer</button>
+            </div>
+          </div>
+
+          <div v-if="expandedFunderId === pf.id" class="mt-4 pl-4" style="border-left:2px solid #e7e8ea">
+            <div v-if="canManageBudgetLines" class="mb-3">
+              <button v-if="trancheFormOpen !== pf.id" class="text-xs font-semibold hover:underline" style="color:#16215a" @click="openTrancheForm(pf)">+ Ajouter une tranche</button>
+              <div v-else class="space-y-2">
+                <div class="grid grid-cols-1 md:grid-cols-3 gap-3">
+                  <input v-model="trancheForm.label" class="input-field" placeholder="ex: Tranche 1" />
+                  <input v-model.number="trancheForm.expected_amount" type="number" class="input-field" placeholder="Montant attendu" />
+                  <input v-model="trancheForm.expected_date" type="date" class="input-field" />
+                </div>
+                <input v-model="trancheForm.condition_note" class="input-field" placeholder="Condition (optionnel, ex: après rapport intermédiaire)" />
+                <p v-if="trancheFormError" class="text-xs font-medium" style="color:#ba1a1a">{{ trancheFormError }}</p>
+                <div class="flex gap-2">
+                  <button class="btn-primary" style="padding:6px 14px;font-size:12px" :disabled="savingTranche" @click="addTranche(pf)">Enregistrer</button>
+                  <button class="btn-secondary" style="padding:6px 14px;font-size:12px" @click="trancheFormOpen = null">Annuler</button>
+                </div>
+              </div>
+            </div>
+
+            <p v-if="!(pf.tranches || []).length" class="text-xs" style="color:#8a9099">Aucune tranche enregistrée.</p>
+            <div v-for="t in pf.tranches || []" :key="t.id" class="flex items-center justify-between flex-wrap gap-2 py-2" style="border-top:1px solid #f3f4f6">
+              <div>
+                <p class="text-xs font-semibold" style="color:#16215a">{{ t.label }} — {{ formatMoney(t.expected_amount) }}</p>
+                <p class="text-[10px]" style="color:#8a9099">{{ t.condition_note || (t.expected_date ? `Attendue le ${formatDate(t.expected_date)}` : '') }}</p>
+              </div>
+              <div class="flex items-center gap-2">
+                <span class="badge text-xs" :class="trancheStatusBadge(t.status)">{{ trancheStatusLabel(t.status) }}</span>
+                <template v-if="t.status !== 'received' && (isAccountant || canManageBudgetLines)">
+                  <input
+                    :value="receiptAmount(t)"
+                    type="number"
+                    class="input-field w-24"
+                    style="padding:4px 6px"
+                    :placeholder="t.expected_amount"
+                    @input="setReceiptAmount(t, $event.target.value)"
+                  />
+                  <button class="btn-secondary" style="padding:4px 10px;font-size:11px" @click="recordTrancheReceipt(pf, t)">Marquer reçue</button>
+                </template>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Plan §B.8 — journaux de trésorerie (caisse/banque). -->
+    <div v-if="selectedProjectId && (canManageBudgetLines || isAccountant)" class="table-container">
+      <div class="p-6 flex items-center justify-between flex-wrap gap-3" style="border-bottom:1px solid #e7e8ea">
+        <h3 class="font-display text-base font-bold" style="color:#16215a">Journaux de trésorerie</h3>
+        <button v-if="canManageBudgetLines" class="btn-secondary" style="padding:6px 14px;font-size:12px" @click="openJournalForm">
+          + Nouveau journal
+        </button>
+      </div>
+
+      <div v-if="canManageBudgetLines && journalFormOpen" class="p-6 space-y-3" style="border-bottom:1px solid #e7e8ea">
+        <div class="grid grid-cols-1 md:grid-cols-4 gap-4">
+          <div>
+            <label class="block text-xs font-semibold text-on-surface mb-1.5">Nom</label>
+            <input v-model="journalForm.name" class="input-field" placeholder="ex: Caisse Lomé" />
+          </div>
+          <div>
+            <label class="block text-xs font-semibold text-on-surface mb-1.5">Type</label>
+            <select v-model="journalForm.type" class="input-field">
+              <option value="caisse">Caisse</option>
+              <option value="banque">Banque</option>
+            </select>
+          </div>
+          <div>
+            <label class="block text-xs font-semibold text-on-surface mb-1.5">Devise</label>
+            <select v-model="journalForm.currency" class="input-field">
+              <option value="">Devise du projet ({{ selectedProject?.reference_currency || 'XOF' }})</option>
+              <option v-for="c in currencyOptions" :key="c" :value="c">{{ c }}</option>
+            </select>
+          </div>
+          <div>
+            <label class="block text-xs font-semibold text-on-surface mb-1.5">Solde initial</label>
+            <input v-model.number="journalForm.initial_balance" type="number" class="input-field" />
+          </div>
+        </div>
+        <p v-if="journalFormError" class="text-xs font-medium" style="color:#ba1a1a">{{ journalFormError }}</p>
+        <div class="flex gap-2">
+          <button class="btn-primary" :disabled="savingJournal" @click="addJournal">{{ savingJournal ? 'Création...' : 'Créer' }}</button>
+          <button class="btn-secondary" @click="journalFormOpen = false">Annuler</button>
+        </div>
+      </div>
+
+      <div v-if="!journals.length" class="p-6 text-sm" style="color:#8a9099">Aucun journal de trésorerie pour ce projet.</div>
+      <div v-else class="overflow-x-auto">
+        <table class="w-full text-left border-collapse">
+          <thead>
+            <tr>
+              <th class="table-header px-6 py-3">Nom</th>
+              <th class="table-header px-6 py-3">Type</th>
+              <th class="table-header px-6 py-3">Devise</th>
+              <th class="table-header px-6 py-3">Solde actuel</th>
+              <th class="table-header px-6 py-3"></th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="j in journals" :key="j.id" class="table-row">
+              <td class="px-6 py-3 text-sm font-semibold" style="color:#16215a">{{ j.name }}</td>
+              <td class="px-6 py-3 text-xs" style="color:#8a9099">{{ j.type === 'caisse' ? 'Caisse' : 'Banque' }}</td>
+              <td class="px-6 py-3 text-xs" style="color:#8a9099">{{ j.currency }}</td>
+              <td class="px-6 py-3 font-mono-label text-sm tabular-nums" style="color:#16215a">{{ j.current_balance?.toLocaleString('fr-FR') }} {{ j.currency }}</td>
+              <td class="px-6 py-3 text-right">
+                <button v-if="canManageBudgetLines" class="text-[10px] font-semibold hover:underline" style="color:#ba1a1a" @click="removeJournal(j)">Supprimer</button>
               </td>
             </tr>
           </tbody>
@@ -439,6 +778,42 @@
         <div class="flex gap-2 justify-end mt-4">
           <button class="btn-secondary" @click="rejectTarget = null">Annuler</button>
           <button class="btn-primary" style="background:#ba1a1a" :disabled="actingOnExpense === rejectTarget.id" @click="confirmReject">Confirmer le rejet</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Plan §6.3 — modal de demande de réallocation budgétaire -->
+    <div v-if="reallocationModalOpen" class="quick-modal-backdrop" @click="reallocationModalOpen = false">
+      <div class="quick-modal card" @click.stop>
+        <h3 class="font-display font-semibold text-sm mb-3" style="color:#16215a">Demande de réallocation</h3>
+        <div class="space-y-3">
+          <div>
+            <label class="block text-xs font-semibold text-on-surface mb-1.5">Ligne source</label>
+            <select v-model="reallocationFromId" class="input-field" @change="onReallocationSourceChange">
+              <option v-for="b in budgets" :key="b.id" :value="b.id">{{ b.category }} ({{ formatMoney(b.balance) }} disponible)</option>
+            </select>
+          </div>
+          <div>
+            <label class="block text-xs font-semibold text-on-surface mb-1.5">Ligne destination</label>
+            <select v-model="reallocationToId" class="input-field">
+              <option v-for="b in reallocationTargets" :key="b.id" :value="b.id">{{ b.category }}</option>
+            </select>
+          </div>
+          <div>
+            <label class="block text-xs font-semibold text-on-surface mb-1.5">Montant (FCFA)</label>
+            <input v-model.number="reallocationAmount" type="number" step="25" class="input-field" />
+          </div>
+          <div>
+            <label class="block text-xs font-semibold text-on-surface mb-1.5">Motif (optionnel)</label>
+            <textarea v-model="reallocationReason" class="input-field" rows="2" placeholder="Ex. Surcharge logistique..."></textarea>
+          </div>
+        </div>
+        <p v-if="reallocationError" class="text-xs font-medium mt-2" style="color:#ba1a1a">{{ reallocationError }}</p>
+        <div class="flex gap-2 justify-end mt-4">
+          <button class="btn-secondary" @click="reallocationModalOpen = false">Annuler</button>
+          <button class="btn-primary" :disabled="reallocationSaving" @click="submitReallocation">
+            {{ reallocationSaving ? 'Envoi...' : 'Soumettre la demande' }}
+          </button>
         </div>
       </div>
     </div>
@@ -467,6 +842,11 @@ const isPartner = computed(() => currentUser.value?.role === 'partner')
 // terrain — transport, petits achats), essentiellement via mobile mais
 // disponible ici aussi pour la cohérence.
 const canSubmitExpense = computed(() => ['coordinator', 'se_manager', 'super_admin', 'field_agent'].includes(currentUser.value?.role))
+
+// Plan §6.3 — les gestionnaires (BudgetLinePolicy::create /
+// BudgetReallocationRequestPolicy) peuvent basculer le hard cap et gérer les
+// réallocations. Le comptable valide les dépenses ; le bailleur lit.
+const canManageBudgetLines = computed(() => ['coordinator', 'se_manager', 'super_admin'].includes(currentUser.value?.role))
 
 // Matches ReportPolicy::CAN_GENERATE exactly (coordinator/se_manager/
 // accountant/super_admin) — the budget-report button must only appear for
@@ -498,12 +878,14 @@ const highlightBudgetLineId = ref(null)
 const projects = ref([])
 const selectedProjectId = ref(null)
 const budgets = ref([])
+const activities = ref([])
 const summary = ref({})
 const loading = ref(true)
 const formOpen = ref(false)
 const saving = ref(false)
 const formError = ref('')
-const form = reactive({ category: '', allocated: 0 })
+// Plan §B.9 — code comptable libre, optionnel.
+const form = reactive({ category: '', allocated: 0, account_code: '' })
 const suggestions = ref([])
 const loadingSuggestions = ref(false)
 const regenerating = ref(false)
@@ -536,6 +918,14 @@ const generateForecast = async () => {
 const selectedProject = computed(() => projects.value.find((p) => p.id === selectedProjectId.value))
 
 const formatMoney = (value) => value ? `${Number(value).toLocaleString('fr-FR')} FCFA` : '0 FCFA'
+
+// Plan §B.5 — IPC ≥1 vert (bonne gestion), 0.8-1 orange (vigilance), <0.8 rouge (alerte critique).
+const ipcStatusLabels = { green: 'Bonne gestion', orange: 'Vigilance', red: 'Alerte critique', unknown: 'N/A' }
+const ipcStatusColors = { green: 'color:#2e7d32', orange: 'color:#c98a2c', red: 'color:#ba1a1a', unknown: 'color:#8a9099' }
+const ipcStatusBadges = { green: 'badge-success', orange: 'badge-warning', red: 'badge-error', unknown: 'badge-neutral' }
+const ipcStatusLabel = (status) => ipcStatusLabels[status] || ipcStatusLabels.unknown
+const ipcColor = (status) => ipcStatusColors[status] || ipcStatusColors.unknown
+const ipcBadge = (status) => ipcStatusBadges[status] || ipcStatusBadges.unknown
 const formatDate = (value) => value ? new Date(value).toLocaleDateString('fr-FR', { day: '2-digit', month: 'short', year: 'numeric' }) : '—'
 
 const expenseStatusMap = {
@@ -621,23 +1011,101 @@ const load = async () => {
     return
   }
   loading.value = true
-  try {
-    // Le Bailleur n'a pas accès à /finance/budgets (BudgetLinePolicy::viewAny
-    // l'exclut désormais — CDC : vue agrégée uniquement via /finance/summary).
-    const [budgetsRes, summaryRes] = await Promise.all([
-      isPartner.value ? Promise.resolve({ data: [] }) : apiFetch(`/v1/projects/${selectedProjectId.value}/finance/budgets`),
-      apiFetch(`/v1/projects/${selectedProjectId.value}/finance/summary`),
-    ])
-    budgets.value = budgetsRes.data || []
-    summary.value = summaryRes.summary || {}
-    summary.value.alert_count = summaryRes.alert_count
-    summary.value.by_category = summaryRes.by_category || []
-  } catch {
-    budgets.value = []
-  } finally {
-    loading.value = false
+  // allSettled, not all: a partner legitimately 403s on /finance/budgets
+  // (BudgetLinePolicy::viewAny excludes them — CDC: vue agrégée uniquement
+  // via /finance/summary). With Promise.all, that single rejection used to
+  // discard summaryRes too, even though it resolved fine — leaving every
+  // stat card at 0 for the one role /finance/summary exists to serve.
+  const [budgetsResult, summaryResult] = await Promise.allSettled([
+    isPartner.value ? Promise.resolve({ data: [] }) : apiFetch(`/v1/projects/${selectedProjectId.value}/finance/budgets`),
+    apiFetch(`/v1/projects/${selectedProjectId.value}/finance/summary`),
+  ])
+  budgets.value = budgetsResult.status === 'fulfilled' ? (budgetsResult.value.data || []) : []
+  if (summaryResult.status === 'fulfilled') {
+    summary.value = summaryResult.value.summary || {}
+    summary.value.alert_count = summaryResult.value.alert_count
+    summary.value.by_category = summaryResult.value.by_category || []
+  } else {
+    summary.value = {}
   }
-  await Promise.all([loadSuggestions(), loadMonthlySeries()])
+  loading.value = false
+  await Promise.all([loadSuggestions(), loadMonthlySeries(), loadActivities(), loadReallocations(), loadJournals(), loadIndicators(), loadFunders()])
+}
+
+// Plan §B.5 — TEF/TEB/burn rate/IPC.
+const indicators = ref(null)
+const loadIndicators = async () => {
+  if (!selectedProjectId.value) {
+    indicators.value = null
+    return
+  }
+  try {
+    const res = await apiFetch(`/v1/projects/${selectedProjectId.value}/finance/indicators`)
+    indicators.value = res.data || null
+  } catch {
+    indicators.value = null
+  }
+}
+
+// Plan §B.6 — plan de financement (bailleurs + tranches).
+const funders = ref([])
+const loadFunders = async () => {
+  if (!selectedProjectId.value) {
+    funders.value = []
+    return
+  }
+  try {
+    const res = await apiFetch(`/v1/projects/${selectedProjectId.value}/funders`)
+    funders.value = res.data || []
+  } catch {
+    funders.value = []
+  }
+}
+
+// Plan §B.8 — journaux de trésorerie (caisse/banque) du projet.
+const journals = ref([])
+const loadJournals = async () => {
+  if (!selectedProjectId.value) {
+    journals.value = []
+    return
+  }
+  try {
+    const res = await apiFetch(`/v1/projects/${selectedProjectId.value}/treasury-journals`)
+    journals.value = res.data || []
+  } catch {
+    journals.value = []
+  }
+}
+
+// Plan §6.1 — activités du projet pour le picker optionnel de la dépense.
+const loadActivities = async () => {
+  if (!selectedProjectId.value) {
+    activities.value = []
+    return
+  }
+  try {
+    const res = await apiFetch(`/v1/projects/${selectedProjectId.value}/activities`)
+    activities.value = res.data || []
+  } catch {
+    activities.value = []
+  }
+}
+
+// Plan §6.3 — liste des demandes de réallocation (gestionnaires uniquement).
+const loadReallocations = async () => {
+  if (!selectedProjectId.value || isPartner.value || !canManageBudgetLines.value) {
+    reallocations.value = []
+    return
+  }
+  loadingReallocations.value = true
+  try {
+    const res = await apiFetch(`/v1/projects/${selectedProjectId.value}/finance/reallocations`)
+    reallocations.value = res.data || []
+  } catch {
+    reallocations.value = []
+  } finally {
+    loadingReallocations.value = false
+  }
 }
 
 const loadSuggestions = async () => {
@@ -737,10 +1205,265 @@ const createBudget = async () => {
   }
 }
 
+// ── Plan §6.3 — bascule du blocage budgétaire (enforce_hard_cap) ────────────
+const togglingCapId = ref(null)
+const toggleHardCap = async (budget, enforce) => {
+  togglingCapId.value = budget.id
+  try {
+    const res = await apiFetch(`/v1/projects/${selectedProjectId.value}/finance/budgets/${budget.id}`, {
+      method: 'PUT',
+      body: { enforce_hard_cap: enforce },
+    })
+    budget.enforce_hard_cap = Boolean(res?.data?.enforce_hard_cap)
+  } catch (error) {
+    alert(error?.data?.message || 'Impossible de modifier le blocage.')
+  } finally {
+    togglingCapId.value = null
+  }
+}
+
+// ── Plan §6.3 — circuit de réallocation budgétaire ──────────────────────────
+const reallocations = ref([])
+const loadingReallocations = ref(false)
+const reallocationModalOpen = ref(false)
+const reallocationFromId = ref(null)
+const reallocationToId = ref(null)
+const reallocationAmount = ref(0)
+const reallocationReason = ref('')
+const reallocationError = ref('')
+const reallocationSaving = ref(false)
+const actingOnReallocation = ref(null)
+
+const reallocationTargets = computed(() => budgets.value.filter((b) => b.id !== reallocationFromId.value))
+
+const reallocationStatusMap = {
+  pending: { label: 'En attente', badge: 'badge-warning' },
+  approved: { label: 'Approuvé', badge: 'badge-success' },
+  rejected: { label: 'Rejeté', badge: 'badge-error' },
+}
+const reallocationStatusLabel = (status) => reallocationStatusMap[status]?.label || status
+const reallocationStatusBadge = (status) => reallocationStatusMap[status]?.badge || 'badge-neutral'
+
+const openReallocation = (budget) => {
+  reallocationFromId.value = budget?.id || budgets.value[0]?.id || null
+  reallocationToId.value = null
+  reallocationAmount.value = 0
+  reallocationReason.value = ''
+  reallocationError.value = ''
+  reallocationModalOpen.value = true
+}
+
+const onReallocationSourceChange = () => {
+  if (reallocationToId.value === reallocationFromId.value) reallocationToId.value = null
+}
+
+const submitReallocation = async () => {
+  if (!reallocationFromId.value || !reallocationToId.value) {
+    reallocationError.value = 'Choisissez une ligne source et une ligne destination.'
+    return
+  }
+  if (reallocationFromId.value === reallocationToId.value) {
+    reallocationError.value = 'La ligne source et la ligne destination doivent être différentes.'
+    return
+  }
+  reallocationSaving.value = true
+  reallocationError.value = ''
+  try {
+    await apiFetch(`/v1/projects/${selectedProjectId.value}/finance/reallocations`, {
+      method: 'POST',
+      body: {
+        from_budget_line_id: reallocationFromId.value,
+        to_budget_line_id: reallocationToId.value,
+        amount: reallocationAmount.value,
+        reason: reallocationReason.value,
+      },
+    })
+    reallocationModalOpen.value = false
+    await Promise.all([load(), loadReallocations()])
+  } catch (error) {
+    reallocationError.value = error?.data?.message || 'Impossible de soumettre la demande.'
+  } finally {
+    reallocationSaving.value = false
+  }
+}
+
+const decideReallocation = async (req, action) => {
+  const verb = action === 'approve' ? 'approuver' : 'rejeter'
+  if (!confirm(`${verb === 'approuver' ? 'Approuver' : 'Rejeter'} la réallocation de ${formatMoney(req.amount)} ?`)) return
+  actingOnReallocation.value = req.id
+  try {
+    await apiFetch(`/v1/projects/${selectedProjectId.value}/finance/reallocations/${req.id}`, {
+      method: 'PUT',
+      body: { action },
+    })
+    await Promise.all([load(), loadReallocations()])
+  } catch (error) {
+    alert(error?.data?.message || 'Impossible de traiter la demande.')
+  } finally {
+    actingOnReallocation.value = null
+  }
+}
+
+// ── Plan §B.6 — bailleurs multiples & tranches de financement ──────────────
+const funderFormOpen = ref(false)
+const funderForm = reactive({ funder_name: '', funder_country: '', contribution_amount: null, contribution_percent: null })
+const savingFunder = ref(false)
+const funderFormError = ref('')
+
+const openFunderForm = () => {
+  funderForm.funder_name = ''
+  funderForm.funder_country = ''
+  funderForm.contribution_amount = null
+  funderForm.contribution_percent = null
+  funderFormError.value = ''
+  funderFormOpen.value = true
+}
+
+const addFunder = async () => {
+  savingFunder.value = true
+  funderFormError.value = ''
+  try {
+    await apiFetch(`/v1/projects/${selectedProjectId.value}/funders`, {
+      method: 'POST',
+      body: {
+        funder_name: funderForm.funder_name,
+        funder_country: funderForm.funder_country || null,
+        contribution_amount: funderForm.contribution_amount || null,
+        contribution_percent: funderForm.contribution_percent || null,
+      },
+    })
+    funderFormOpen.value = false
+    await loadFunders()
+  } catch (error) {
+    funderFormError.value = error?.data?.message || 'Vérifiez les champs du formulaire.'
+  } finally {
+    savingFunder.value = false
+  }
+}
+
+const removeFunder = async (pf) => {
+  if (!confirm(`Retirer ${pf.funder?.name} du plan de financement de ce projet ?`)) return
+  try {
+    await apiFetch(`/v1/projects/${selectedProjectId.value}/funders/${pf.id}`, { method: 'DELETE' })
+    await loadFunders()
+  } catch (error) {
+    alert(error?.data?.message || 'Impossible de retirer ce bailleur.')
+  }
+}
+
+const expandedFunderId = ref(null)
+const toggleFunderExpanded = (pf) => {
+  expandedFunderId.value = expandedFunderId.value === pf.id ? null : pf.id
+}
+
+const trancheFormOpen = ref(null) // project_funder id, or null
+const trancheForm = reactive({ label: '', expected_amount: null, expected_date: '', condition_note: '' })
+const savingTranche = ref(false)
+const trancheFormError = ref('')
+
+const openTrancheForm = (pf) => {
+  trancheForm.label = ''
+  trancheForm.expected_amount = null
+  trancheForm.expected_date = ''
+  trancheForm.condition_note = ''
+  trancheFormError.value = ''
+  trancheFormOpen.value = pf.id
+}
+
+const addTranche = async (pf) => {
+  savingTranche.value = true
+  trancheFormError.value = ''
+  try {
+    await apiFetch(`/v1/projects/${selectedProjectId.value}/funders/${pf.id}/tranches`, {
+      method: 'POST',
+      body: { ...trancheForm, condition_note: trancheForm.condition_note || null, expected_date: trancheForm.expected_date || null },
+    })
+    trancheFormOpen.value = null
+    await loadFunders()
+  } catch (error) {
+    trancheFormError.value = error?.data?.message || 'Vérifiez les champs du formulaire.'
+  } finally {
+    savingTranche.value = false
+  }
+}
+
+// Plan §B.6 — enregistrement de la réception d'une tranche (comptable ou
+// gestionnaire) : clé = tranche.id, même pattern que exchangeRateInputs.
+const tranchereceiptInputs = reactive({})
+const receiptAmount = (tranche) => tranchereceiptInputs[tranche.id] ?? tranche.expected_amount
+const setReceiptAmount = (tranche, value) => { tranchereceiptInputs[tranche.id] = value === '' ? null : Number(value) }
+const recordTrancheReceipt = async (pf, tranche) => {
+  const amount = tranchereceiptInputs[tranche.id] ?? tranche.expected_amount
+  try {
+    await apiFetch(`/v1/projects/${selectedProjectId.value}/funders/${pf.id}/tranches/${tranche.id}`, {
+      method: 'PUT',
+      body: { status: 'received', received_amount: amount, received_date: new Date().toISOString().slice(0, 10) },
+    })
+    delete tranchereceiptInputs[tranche.id]
+    await loadFunders()
+  } catch (error) {
+    alert(error?.data?.message || 'Impossible d\'enregistrer la réception.')
+  }
+}
+
+const trancheStatusMap = {
+  pending: { label: 'Attendue', badge: 'badge-neutral' },
+  received: { label: 'Reçue', badge: 'badge-success' },
+  conditioned: { label: 'Conditionnée', badge: 'badge-warning' },
+}
+const trancheStatusLabel = (s) => trancheStatusMap[s]?.label || s
+const trancheStatusBadge = (s) => trancheStatusMap[s]?.badge || 'badge-neutral'
+
+// ── Plan §B.8 — journaux de trésorerie (caisse/banque) ──────────────────────
+const journalFormOpen = ref(false)
+const journalForm = reactive({ name: '', type: 'caisse', currency: '', initial_balance: 0 })
+const savingJournal = ref(false)
+const journalFormError = ref('')
+
+const openJournalForm = () => {
+  journalForm.name = ''
+  journalForm.type = 'caisse'
+  journalForm.currency = ''
+  journalForm.initial_balance = 0
+  journalFormError.value = ''
+  journalFormOpen.value = true
+}
+
+const addJournal = async () => {
+  savingJournal.value = true
+  journalFormError.value = ''
+  try {
+    await apiFetch(`/v1/projects/${selectedProjectId.value}/treasury-journals`, {
+      method: 'POST',
+      body: { ...journalForm, currency: journalForm.currency || undefined },
+    })
+    journalFormOpen.value = false
+    await loadJournals()
+  } catch (error) {
+    journalFormError.value = error?.data?.message || 'Vérifiez les champs du formulaire.'
+  } finally {
+    savingJournal.value = false
+  }
+}
+
+const removeJournal = async (journal) => {
+  if (!confirm(`Supprimer le journal "${journal.name}" ?`)) return
+  try {
+    await apiFetch(`/v1/projects/${selectedProjectId.value}/treasury-journals/${journal.id}`, { method: 'DELETE' })
+    await loadJournals()
+  } catch (error) {
+    alert(error?.data?.message || 'Impossible de supprimer ce journal (des dépenses y sont peut-être rattachées).')
+  }
+}
+
 // ── Soumission de dépense ──────────────────────────────────────────────────
 const expenseFormOpen = ref(false)
-const expenseForm = reactive({ budget_line_id: null, amount: 0, description: '' })
+// Plan §B.7/§B.8 — devise (omise = devise du projet) et journal de
+// trésorerie (optionnel) de paiement.
+const expenseForm = reactive({ budget_line_id: null, amount: 0, description: '', activity_id: null, currency: '', journal_id: null })
+const currencyOptions = ['XOF', 'XAF', 'EUR', 'USD', 'GBP', 'CAD', 'CHF']
 const expenseProofFile = ref(null)
+const expenseProofFiles = ref([])
 const expenseFormError = ref('')
 const submittingExpense = ref(false)
 
@@ -748,13 +1471,21 @@ const openExpenseForm = () => {
   expenseForm.budget_line_id = budgets.value[0]?.id || null
   expenseForm.amount = 0
   expenseForm.description = ''
+  expenseForm.activity_id = null
+  expenseForm.currency = ''
+  expenseForm.journal_id = null
   expenseProofFile.value = null
+  expenseProofFiles.value = []
   expenseFormError.value = ''
   expenseFormOpen.value = true
 }
 
 const onProofFileChange = (event) => {
   expenseProofFile.value = event.target.files?.[0] || null
+}
+
+const onProofFilesChange = (event) => {
+  expenseProofFiles.value = Array.from(event.target.files || [])
 }
 
 const submitExpense = async () => {
@@ -764,12 +1495,30 @@ const submitExpense = async () => {
     const body = new FormData()
     body.append('amount', expenseForm.amount)
     body.append('description', expenseForm.description)
+    // Plan §6.1 — activité optionnelle.
+    if (expenseForm.activity_id) body.append('activity_id', expenseForm.activity_id)
+    // Plan §B.7 — devise, omise = devise du projet.
+    if (expenseForm.currency) body.append('currency', expenseForm.currency)
+    // Plan §B.8 — journal de trésorerie (caisse/banque) de paiement.
+    if (expenseForm.journal_id) body.append('journal_id', expenseForm.journal_id)
     if (expenseProofFile.value) body.append('proof_file', expenseProofFile.value)
 
-    await apiFetch(`/v1/projects/${selectedProjectId.value}/finance/budgets/${expenseForm.budget_line_id}/expenses`, {
+    const res = await apiFetch(`/v1/projects/${selectedProjectId.value}/finance/budgets/${expenseForm.budget_line_id}/expenses`, {
       method: 'POST',
       body,
     })
+    const expenseId = res?.data?.id
+
+    // Plan §6.2 — pièces jointes multiples, une fois la dépense créée.
+    if (expenseId && expenseProofFiles.value.length) {
+      const files = new FormData()
+      expenseProofFiles.value.forEach((file) => files.append('files[]', file))
+      await apiFetch(`/v1/projects/${selectedProjectId.value}/finance/expenses/${expenseId}/attachments`, {
+        method: 'POST',
+        body: files,
+      })
+    }
+
     expenseFormOpen.value = false
     historyStatus.value = 'pending'
     await Promise.all([load(), loadHistory()])
@@ -782,12 +1531,20 @@ const submitExpense = async () => {
 
 // ── Validation des dépenses (Comptable) ─────────────────────────────────────
 const actingOnExpense = ref(null)
+// Plan §B.7 — un taux par dépense en attente de conversion (clé = expense.id).
+const exchangeRateInputs = reactive({})
 
-const validateExpense = async (expense) => {
+const validateExpense = async (expense, exchangeRate) => {
   actingOnExpense.value = expense.id
   try {
-    await apiFetch(`/v1/projects/${selectedProjectId.value}/finance/expenses/${expense.id}/validate`, { method: 'PUT' })
+    await apiFetch(`/v1/projects/${selectedProjectId.value}/finance/expenses/${expense.id}/validate`, {
+      method: 'PUT',
+      body: exchangeRate ? { exchange_rate: exchangeRate } : {},
+    })
+    delete exchangeRateInputs[expense.id]
     await Promise.all([load(), loadHistory()])
+  } catch (error) {
+    alert(error?.data?.message || 'Impossible de valider cette dépense.')
   } finally {
     actingOnExpense.value = null
   }

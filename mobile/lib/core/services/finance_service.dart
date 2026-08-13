@@ -30,16 +30,27 @@ class FinanceService {
     return ((res['data'] as List?) ?? []).cast<Map<String, dynamic>>();
   }
 
+  /// Activities of a project — for the optional activity link on an expense
+  /// submission (Plan §6.1), mirroring FinanceController's activity_id field.
+  Future<List<Map<String, dynamic>>> listActivities(int projectId) async {
+    final res =
+        await _client.get('/v1/projects/$projectId/activities')
+            as Map<String, dynamic>;
+    return ((res['data'] as List?) ?? []).cast<Map<String, dynamic>>();
+  }
+
   Future<Map<String, dynamic>> submitExpense({
     required int projectId,
     required int budgetLineId,
     required double amount,
     required String description,
     String? proofFilePath,
+    int? activityId,
   }) async {
     final fields = <String, String>{
       'amount': '$amount',
       'description': description,
+      if (activityId != null) 'activity_id': '$activityId',
     };
     final files = <String, List<String>>{
       if (proofFilePath != null) 'proof_file': [proofFilePath],

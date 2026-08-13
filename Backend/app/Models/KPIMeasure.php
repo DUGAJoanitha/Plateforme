@@ -5,6 +5,7 @@ namespace App\Models;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
+use Illuminate\Database\Eloquent\Relations\HasMany;
 
 class KPIMeasure extends Model
 {
@@ -40,5 +41,15 @@ class KPIMeasure extends Model
     public function collector(): BelongsTo
     {
         return $this->belongsTo(User::class, 'collected_by');
+    }
+
+    /**
+     * Plan §5.3 — ventilation de cette mesure par dimension
+     * (genre/tranche d'âge/région/catégorie). Optionnelle : une mesure sans
+     * ventilation reste valide.
+     */
+    public function breakdowns(): HasMany
+    {
+        return $this->hasMany(KPIMeasureBreakdown::class, 'kpi_measure_id');
     }
 }

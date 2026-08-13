@@ -160,6 +160,8 @@ class DashboardTest extends TestCase
         ]);
 
         $partner = User::factory()->create(['org_id' => $this->org->id, 'role' => 'partner']);
+        // partner/bailleur is scoped to project(s) it funds — see donor() in DashboardController.
+        $this->project->members()->syncWithoutDetaching([$partner->id]);
         Sanctum::actingAs($partner, ['*']);
 
         $response = $this->getJson('/api/v1/donor/dashboard')->assertStatus(200);

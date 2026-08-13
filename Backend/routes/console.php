@@ -16,6 +16,12 @@ Schedule::command('notifications:scan-overdue')->dailyAt('07:00');
 Schedule::command('notifications:send-reminders')->dailyAt('07:05');
 Schedule::command('notifications:scan-stale')->dailyAt('07:10');
 
+// Échéances de rapports : rappel quotidien des rapports demandés à échéance
+// proche (voir app/Console/Commands/SendReportReminders.php) — commande
+// séparée de notifications:send-reminders pour ne pas toucher à la logique
+// d'activités existante qui fonctionne.
+Schedule::command('reports:send-reminders')->dailyAt('07:12');
+
 // Gestion des risques : identification automatique à partir des données
 // réelles (retards d'activités, dépassements budgétaires, KPI hors
 // trajectoire) — voir app/Console/Commands/ScanDetectedRisks.php.

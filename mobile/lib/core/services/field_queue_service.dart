@@ -23,6 +23,7 @@ class QueuedSubmission {
   final double? gpsLat;
   final double? gpsLng;
   final List<String> photoPaths;
+  final List<String> documentPaths;
   final String? signaturePath;
   final String formName;
   final DateTime createdAt;
@@ -41,6 +42,7 @@ class QueuedSubmission {
     this.gpsLat,
     this.gpsLng,
     this.photoPaths = const [],
+    this.documentPaths = const [],
     this.signaturePath,
     required this.formName,
     required this.createdAt,
@@ -68,6 +70,7 @@ class QueuedSubmission {
         gpsLat: gpsLat,
         gpsLng: gpsLng,
         photoPaths: photoPaths,
+        documentPaths: documentPaths,
         signaturePath: signaturePath,
         formName: formName,
         createdAt: createdAt,
@@ -87,6 +90,7 @@ class QueuedSubmission {
         'gps_lat': gpsLat,
         'gps_lng': gpsLng,
         'photo_paths': photoPaths,
+        'document_paths': documentPaths,
         'signature_path': signaturePath,
         'form_name': formName,
         'created_at': createdAt.toIso8601String(),
@@ -106,6 +110,7 @@ class QueuedSubmission {
         gpsLat: (json['gps_lat'] as num?)?.toDouble(),
         gpsLng: (json['gps_lng'] as num?)?.toDouble(),
         photoPaths: List<String>.from(json['photo_paths'] as List? ?? []),
+        documentPaths: List<String>.from(json['document_paths'] as List? ?? []),
         signaturePath: json['signature_path'] as String?,
         formName: json['form_name'] as String? ?? '',
         createdAt: DateTime.parse(json['created_at'] as String),

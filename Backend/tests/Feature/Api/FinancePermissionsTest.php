@@ -263,6 +263,8 @@ class FinancePermissionsTest extends TestCase
     {
         $this->submitExpenseAsCoordinator();
         $partner = User::factory()->create(['org_id' => $this->org->id, 'role' => 'partner']);
+        // partner/bailleur is scoped to project(s) it funds (authorizeProject).
+        $this->project->members()->syncWithoutDetaching([$partner->id]);
         Sanctum::actingAs($partner, ['*']);
 
         $this->getJson("/api/v1/projects/{$this->project->id}/finance/summary")->assertStatus(200);

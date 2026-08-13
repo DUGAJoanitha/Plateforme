@@ -89,6 +89,9 @@
             <button class="text-sm font-semibold" style="color:#4a8fa8" @click="openKpisModal(prog)">
               Indicateurs du programme
             </button>
+            <button class="text-sm font-semibold" style="color:#16215a" @click="openExecutionModal(prog)">
+              Exécution
+            </button>
           </div>
         </div>
       </div>
@@ -152,6 +155,57 @@
         </div>
       </div>
     </div>
+
+    <!-- Programme execution overview modal (§7.1) -->
+    <div v-if="executionModalProgramme" class="quick-modal-backdrop" @click="executionModalProgramme = null">
+      <div class="quick-modal card" @click.stop>
+        <h3 class="font-display font-semibold text-sm mb-1" style="color:#16215a">Exécution — {{ executionModalProgramme.name }}</h3>
+        <p class="text-xs mb-4" style="color:#8a9099">Synthèse physique et financière agrégée sur les projets du programme.</p>
+
+        <div v-if="loadingExecution" class="text-xs" style="color:#8a9099">Chargement...</div>
+        <template v-else>
+          <div class="space-y-4">
+            <div>
+              <div class="flex items-center justify-between text-sm mb-1">
+                <span class="font-semibold" style="color:#16215a">Exécution physique</span>
+                <span class="font-mono-label text-sm font-bold" style="color:#4a8fa8">{{ programmeExecution['completion_rate_%'] ?? 0 }}%</span>
+              </div>
+              <div class="progress-track h-2">
+                <div
+                  class="h-2 rounded-full"
+                  :style="`width:${Math.min(programmeExecution['completion_rate_%'] ?? 0, 100)}%;background:#4a8fa8`"
+                ></div>
+              </div>
+              <p class="text-xs mt-1.5" style="color:#8a9099">
+                {{ programmeExecution.completed_activities }} / {{ programmeExecution.total_activities }} activité(s) complétée(s)
+              </p>
+            </div>
+
+            <div>
+              <div class="flex items-center justify-between text-sm mb-1">
+                <span class="font-semibold" style="color:#16215a">Exécution financière</span>
+                <span class="font-mono-label text-sm font-bold" :style="programmeExecution['consumption_rate_%'] > 100 ? 'color:#ba1a1a' : 'color:#4a8fa8'">
+                  {{ programmeExecution['consumption_rate_%'] ?? 0 }}%
+                </span>
+              </div>
+              <div class="progress-track h-2">
+                <div
+                  class="h-2 rounded-full"
+                  :style="`width:${Math.min(programmeExecution['consumption_rate_%'] ?? 0, 100)}%;background:${programmeExecution['consumption_rate_%'] > 100 ? '#ba1a1a' : '#4a8fa8'}`"
+                ></div>
+              </div>
+              <p class="text-xs mt-1.5" style="color:#8a9099">
+                {{ formatExecutionMoney(programmeExecution.spent) }} consommé sur {{ formatExecutionMoney(programmeExecution.allocated) }} alloué
+              </p>
+            </div>
+          </div>
+        </template>
+
+        <div class="flex justify-end mt-4">
+          <button class="btn-secondary" @click="executionModalProgramme = null">Fermer</button>
+        </div>
+      </div>
+    </div>
   </div>
 </template>
 
@@ -176,6 +230,19 @@ const savingMembers = ref(false)
 const kpisModalProgramme = ref(null)
 const programmeKpis = ref({ data: [], programme_realisation_rate: 0, projects_count: 0, kpis_count: 0 })
 const loadingKpis = ref(false)
+
+const executionModalProgramme = ref(null)
+const programmeExecution = ref({
+  completed_activities: 0,
+  total_activities: 0,
+  'completion_rate_%': 0,
+  allocated: 0,
+  spent: 0,
+  'consumption_rate_%': 0,
+})
+const loadingExecution = ref(false)
+
+const formatExecutionMoney = (v) => Number(v ?? 0).toLocaleString('fr-FR', { maximumFractionDigits: 0 })
 
 const totalProjects = computed(() => programmes.value.reduce((sum, p) => sum + (p.projects_count || 0), 0))
 const totalMembers = computed(() => programmes.value.reduce((sum, p) => sum + (p.members?.length || 0), 0))
@@ -251,6 +318,26 @@ const openKpisModal = async (prog) => {
     programmeKpis.value = { data: [], programme_realisation_rate: 0, projects_count: 0, kpis_count: 0 }
   } finally {
     loadingKpis.value = false
+  }
+}
+
+const openExecutionModal = async (prog) => {
+  executionModalProgramme.value = prog
+  loadingExecution.value = true
+  try {
+    const res = await apiFetch(`/v1/programmes/${prog.id}/execution-overview`)
+    programmeExecution.value = res.data || programmeExecution.value
+  } catch {
+    programmeExecution.value = {
+      completed_activities: 0,
+      total_activities: 0,
+      'completion_rate_%': 0,
+      allocated: 0,
+      spent: 0,
+      'consumption_rate_%': 0,
+    }
+  } finally {
+    loadingExecution.value = false
   }
 }
 

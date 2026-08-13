@@ -46,9 +46,14 @@ class ReportController extends Controller
         $this->authorize('generate', Report::class);
 
         $validated = $request->validate([
-            'type'   => 'required|in:summary,financial,activities,full',
+            // Plan §6.4 — 'funder' est un rapport de redevabilité destiné au
+            // bailleur : détail des dépenses ligne à ligne (avec pièces
+            // jointes) et bailleur en en-tête, distinct de 'financial' (qui
+            // reste au niveau des lignes budgétaires uniquement).
+            'type'   => 'required|in:summary,financial,activities,full,funder',
             'format' => 'nullable|in:pdf,excel',
             'title'  => 'nullable|string|max:255',
+            'due_date' => 'nullable|date',
         ]);
 
         try {
@@ -58,6 +63,7 @@ class ReportController extends Controller
                 $validated['format'] ?? 'pdf',
                 $request->user()->id,
                 $validated['title'] ?? null,
+                $validated['due_date'] ?? null,
             );
         } catch (\Exception $e) {
             return response()->json(['message' => 'Erreur lors de la génération du rapport.', 'error' => $e->getMessage()], 500);

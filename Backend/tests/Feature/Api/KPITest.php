@@ -193,6 +193,61 @@ class KPITest extends TestCase
         ])->assertStatus(422);
     }
 
+    // ── addMeasureBreakdowns (Plan §5.3 — désagrégation) ─────────────────
+
+    public function test_add_measure_breakdowns_stores_dimensions_for_a_measure(): void
+    {
+        $kpi = KPI::factory()->create(['project_id' => $this->project->id, 'target_value' => 100, 'current_value' => 0]);
+        $measure = $kpi->measures()->create(['value' => 45, 'collected_at' => now()]);
+        Sanctum::actingAs($this->coordinator, ['*']);
+
+        $this->postJson("/api/v1/projects/{$this->project->id}/kpis/{$kpi->id}/measures/{$measure->id}/breakdowns", [
+            'breakdowns' => [
+                ['dimension' => 'gender', 'breakdown_key' => 'female', 'value' => 25],
+                ['dimension' => 'gender', 'breakdown_key' => 'male', 'value' => 20],
+            ],
+        ])->assertStatus(200)
+            ->assertJsonCount(2, 'data');
+
+        $this->assertDatabaseCount('kpi_measure_breakdowns', 2);
+        $this->assertDatabaseHas('kpi_measure_breakdowns', [
+            'kpi_measure_id' => $measure->id,
+            'dimension' => 'gender',
+            'breakdown_key' => 'female',
+            'value' => 25,
+        ]);
+    }
+
+    public function test_add_measure_breakdowns_rewrites_the_ventilation_in_place(): void
+    {
+        $kpi = KPI::factory()->create(['project_id' => $this->project->id]);
+        $measure = $kpi->measures()->create(['value' => 50, 'collected_at' => now()]);
+        $measure->breakdowns()->create(['dimension' => 'region', 'breakdown_key' => 'north', 'value' => 30]);
+        Sanctum::actingAs($this->coordinator, ['*']);
+
+        $this->postJson("/api/v1/projects/{$this->project->id}/kpis/{$kpi->id}/measures/{$measure->id}/breakdowns", [
+            'breakdowns' => [
+                ['dimension' => 'region', 'breakdown_key' => 'south', 'value' => 50],
+            ],
+        ])->assertStatus(200)
+            ->assertJsonCount(1, 'data');
+
+        $this->assertDatabaseCount('kpi_measure_breakdowns', 1);
+        $this->assertDatabaseMissing('kpi_measure_breakdowns', ['breakdown_key' => 'north']);
+    }
+
+    public function test_index_exposes_breakdowns_when_present(): void
+    {
+        $kpi = KPI::factory()->create(['project_id' => $this->project->id]);
+        $measure = $kpi->measures()->create(['value' => 10, 'collected_at' => now()]);
+        $measure->breakdowns()->create(['dimension' => 'gender', 'breakdown_key' => 'female', 'value' => 6]);
+        Sanctum::actingAs($this->coordinator, ['*']);
+
+        $this->getJson("/api/v1/projects/{$this->project->id}/kpis")
+            ->assertStatus(200)
+            ->assertJsonPath('data.0.measures.0.breakdowns.0.breakdown_key', 'female');
+    }
+
     // ── history ──────────────────────────────────────────────────────────
 
     public function test_history_returns_measures_ordered_by_most_recent(): void

@@ -12,6 +12,15 @@ class Goal extends Model
 {
     use HasFactory;
 
+    /**
+     * Plan (fiche projet/finance avancée) §E — chaîne de résultats à 3
+     * niveaux. 'result' (Résultat Attendu / Output) est le seul niveau
+     * auquel une Activité peut se rattacher (ActivityController::store) et
+     * le défaut pour tout nouvel objectif — c'est le niveau que TOUS les
+     * objectifs occupaient déjà de fait avant que 'level' n'existe.
+     */
+    public const LEVELS = ['global', 'specific', 'result'];
+
     protected $fillable = [
         'project_id',
         'goal_group_id',
@@ -20,6 +29,10 @@ class Goal extends Model
         'description',
         'status',
         'due_date',
+        // Plan §5.1 — décomposition de la chaîne de résultats (additif, défaut
+        // 'specific' : les objectifs existants conservent leur comportement).
+        'level',
+        'parent_goal_id',
     ];
 
     protected $casts = [
@@ -41,6 +54,23 @@ class Goal extends Model
     public function owner(): BelongsTo
     {
         return $this->belongsTo(User::class, 'owner_id');
+    }
+
+    /**
+     * Plan §5.1 — Objectif Global parent (auto-référence) : null pour un
+     * objectif de premier niveau.
+     */
+    public function parent(): BelongsTo
+    {
+        return $this->belongsTo(Goal::class, 'parent_goal_id');
+    }
+
+    /**
+     * Plan §5.1 — objectifs Spécifiques / Résultats Attendus enfants.
+     */
+    public function children(): HasMany
+    {
+        return $this->hasMany(Goal::class, 'parent_goal_id');
     }
 
     /**
@@ -86,7 +116,7 @@ class Goal extends Model
         $hasActivities = $this->activities->isNotEmpty();
         $hasKpis = $this->kpis->isNotEmpty();
 
-        if (!$hasActivities && !$hasKpis) {
+        if (! $hasActivities && ! $hasKpis) {
             return 0.0;
         }
 

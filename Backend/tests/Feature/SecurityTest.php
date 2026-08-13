@@ -55,7 +55,43 @@ class SecurityTest extends TestCase
 
         Sanctum::actingAs($superAdmin, ['*']);
         $response = $this->getJson("/api/v1/projects/{$project->id}");
-        
+
         $response->assertStatus(200);
+    }
+
+    /**
+     * Plan (finance avancée) §C / §P0 — a partner/bailleur must only reach
+     * project(s) it actually funds. Same organisation is not enough: unlike
+     * every other role, org-wide access does not imply project access for
+     * partner. Regression guard for AuthorizesOrganisation::authorizeProject().
+     */
+    public function test_partner_cannot_access_a_project_in_their_own_organisation_they_do_not_fund(): void
+    {
+        $org = Organisation::factory()->create();
+        $partner = User::factory()->create(['org_id' => $org->id, 'role' => 'partner']);
+        $fundedProject = Project::factory()->create(['org_id' => $org->id]);
+        $otherProject = Project::factory()->create(['org_id' => $org->id]);
+        $fundedProject->members()->attach($partner->id);
+
+        Sanctum::actingAs($partner, ['*']);
+
+        $this->getJson("/api/v1/projects/{$fundedProject->id}/finance/summary")->assertStatus(200);
+        $this->getJson("/api/v1/projects/{$otherProject->id}/finance/summary")->assertStatus(403);
+    }
+
+    /**
+     * Every non-partner role stays org-wide (unchanged behaviour) — the
+     * project-membership check added for partner must not leak onto them.
+     */
+    public function test_non_partner_roles_keep_org_wide_project_access_without_membership(): void
+    {
+        $org = Organisation::factory()->create();
+        $project = Project::factory()->create(['org_id' => $org->id]);
+
+        foreach (['coordinator', 'se_manager', 'accountant'] as $role) {
+            $user = User::factory()->create(['org_id' => $org->id, 'role' => $role]);
+            Sanctum::actingAs($user, ['*']);
+            $this->getJson("/api/v1/projects/{$project->id}")->assertStatus(200);
+        }
     }
 }

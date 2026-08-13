@@ -52,12 +52,18 @@
           <p class="text-[10px] mt-1" style="color:#8a9099">{{ formatDate(n.created_at) }}</p>
         </div>
       </button>
+      <!-- Plan §4.2 — bouton "Voir plus" (backend pagine déjà, page incrémentée ici). -->
+      <div v-if="hasMore" class="flex justify-center pt-2">
+        <button class="btn-secondary" style="padding:6px 16px;font-size:12px" :disabled="loadingMore" @click="loadMore">
+          {{ loadingMore ? 'Chargement...' : 'Voir plus' }}
+        </button>
+      </div>
     </div>
   </div>
 </template>
 
 <script setup>
-import { ref, computed, onMounted, onBeforeUnmount } from 'vue'
+import { ref, reactive, computed, onMounted, onBeforeUnmount } from 'vue'
 
 definePageMeta({ layout: 'default' })
 
@@ -79,6 +85,11 @@ const tabs = [
 const activeTab = ref(null)
 const notifications = ref([])
 const loading = ref(true)
+const loadingMore = ref(false)
+// Plan §4.2 — pagination incrémentale (backend déjà paginé, per_page 50).
+const page = ref(1)
+const meta = reactive({ total: 0, current_page: 1, last_page: 1 })
+const hasMore = computed(() => meta.current_page < meta.last_page)
 // Derived straight from this page's own list — always consistent with what's
 // actually displayed, no separate count to keep manually in sync.
 const unreadCount = computed(() => notifications.value.filter(n => !n.read_at).length)
@@ -103,15 +114,32 @@ const formatDate = (v) => v ? new Date(v).toLocaleString('fr-FR', { day: 'numeri
 
 const load = async () => {
   loading.value = true
+  page.value = 1
   try {
     const params = new URLSearchParams({ per_page: '50' })
     if (activeTab.value) params.set('type', activeTab.value)
     const res = await apiFetch(`/v1/notifications?${params.toString()}`)
     notifications.value = res.data || []
+    if (res.meta) Object.assign(meta, res.meta)
   } catch {
     notifications.value = []
   } finally {
     loading.value = false
+  }
+}
+
+const loadMore = async () => {
+  loadingMore.value = true
+  try {
+    const params = new URLSearchParams({ per_page: '50', page: String(page.value + 1) })
+    if (activeTab.value) params.set('type', activeTab.value)
+    const res = await apiFetch(`/v1/notifications?${params.toString()}`)
+    notifications.value = [...notifications.value, ...(res.data || [])]
+    if (res.meta) Object.assign(meta, res.meta)
+  } catch {
+    // Keep the current list intact on failure.
+  } finally {
+    loadingMore.value = false
   }
 }
 

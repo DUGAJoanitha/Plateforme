@@ -216,7 +216,7 @@ class _LandingScreenState extends State<LandingScreen> with TickerProviderStateM
             boxShadow: [BoxShadow(color: AppColors.secondary.withValues(alpha: 0.45), blurRadius: 24, offset: const Offset(0, 10))],
           ),
           child: const Text(
-            'Sign up',
+            'Log in',
             style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 16, letterSpacing: 0.3),
           ),
         ),

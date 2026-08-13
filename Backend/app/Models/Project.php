@@ -31,6 +31,11 @@ class Project extends Model
         'reference_lat_max',
         'reference_lng_min',
         'reference_lng_max',
+        // Plan §1.5 — bailleur & zone géographique (nullable, additif).
+        'funder_name',
+        'geographic_zone',
+        // Plan §B.7 — devise de référence (défaut 'XOF', voir migration).
+        'reference_currency',
     ];
 
     protected $casts = [
@@ -53,7 +58,7 @@ class Project extends Model
     protected static function booted(): void
     {
         static::saved(function (Project $project) {
-            if (!$project->wasChanged('budget_total') || (float) $project->budget_total <= 0) {
+            if (! $project->wasChanged('budget_total') || (float) $project->budget_total <= 0) {
                 return;
             }
 
@@ -95,7 +100,7 @@ class Project extends Model
      */
     public function typePreset(): ?array
     {
-        if (!$this->project_type) {
+        if (! $this->project_type) {
             return null;
         }
 
@@ -124,6 +129,23 @@ class Project extends Model
     public function budgetLines(): HasMany
     {
         return $this->hasMany(BudgetLine::class, 'project_id');
+    }
+
+    /**
+     * Plan §B.8 — journaux de trésorerie (caisse/banque) de ce projet.
+     */
+    public function treasuryJournals(): HasMany
+    {
+        return $this->hasMany(TreasuryJournal::class, 'project_id');
+    }
+
+    /**
+     * Plan §B.6 — plan de financement de ce projet (un bailleur, sa part,
+     * ses tranches), distinct de funder_name (texte libre, non lié).
+     */
+    public function projectFunders(): HasMany
+    {
+        return $this->hasMany(ProjectFunder::class, 'project_id');
     }
 
     /**
@@ -223,5 +245,21 @@ class Project extends Model
     public function members(): BelongsToMany
     {
         return $this->belongsToMany(User::class, 'project_user');
+    }
+
+    /**
+     * Plan §5.4 — hypothèses du projet, distinctes des risques.
+     */
+    public function assumptions(): HasMany
+    {
+        return $this->hasMany(Assumption::class, 'project_id');
+    }
+
+    /**
+     * Plan §5.2 — entrées du cadre logique du projet.
+     */
+    public function logframeEntries(): HasMany
+    {
+        return $this->hasMany(LogframeEntry::class, 'project_id');
     }
 }

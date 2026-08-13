@@ -196,4 +196,133 @@ class FinanceExpenseTest extends TestCase
             ->assertStatus(200)
             ->assertJsonCount(1, 'data');
     }
+
+    /**
+     * Plan §B.4 — "Fonds engagés" (pending, réservés mais pas encore
+     * décaissés) vs "Fonds décaissés" (validated) : les deux figurent
+     * désormais côte à côte dans finance/summary, sans changer `spent`
+     * (toujours uniquement les dépenses validées) ni le comportement
+     * existant de `remaining`.
+     */
+    public function test_summary_exposes_committed_separately_from_spent(): void
+    {
+        $pendingId = $this->submitExpenseAsCoordinator(['amount' => 3000, 'description' => 'Carburant']);
+        $validatedId = $this->submitExpenseAsCoordinator(['amount' => 2000, 'description' => 'Hébergement']);
+
+        $accountant = User::factory()->create(['org_id' => $this->project->org_id, 'role' => 'accountant']);
+        Sanctum::actingAs($accountant, ['*']);
+        $this->putJson("/api/v1/projects/{$this->project->id}/finance/expenses/{$validatedId}/validate")->assertStatus(200);
+
+        $response = $this->getJson("/api/v1/projects/{$this->project->id}/finance/summary")->assertStatus(200);
+
+        $response->assertJsonPath('summary.total_spent', 2000)
+            ->assertJsonPath('summary.total_committed', 3000)
+            ->assertJsonPath('summary.remaining', 98000)
+            ->assertJsonPath('summary.remaining_after_commitments', 95000);
+
+        $category = collect($response->json('by_category'))->first();
+        $this->assertSame(3000.0, (float) $category['committed']);
+
+        // The pending expense itself is untouched — this is purely additive.
+        $this->assertDatabaseHas('expenses', ['id' => $pendingId, 'status' => 'pending']);
+    }
+
+    /**
+     * Plan §B.5 — TEF/TEB/burn rate/IPC exposés comme métriques nommées.
+     * Budget 100 000, décaissé 40 000 → TEF 40%. Physique : 2 activités
+     * dont 1 terminée → TEP 50%. IPC = 50/40 = 1.25 ≥ 1 → vert.
+     */
+    public function test_indicators_computes_tef_tep_and_ipc(): void
+    {
+        $goal = \App\Models\Goal::factory()->create(['project_id' => $this->project->id]);
+        \App\Models\Activity::factory()->create(['project_id' => $this->project->id, 'goal_id' => $goal->id, 'status' => 'completed']);
+        \App\Models\Activity::factory()->create(['project_id' => $this->project->id, 'goal_id' => $goal->id, 'status' => 'in_progress']);
+
+        $expenseId = $this->submitExpenseAsCoordinator(['amount' => 40000, 'description' => 'Matériel']);
+        $accountant = User::factory()->create(['org_id' => $this->project->org_id, 'role' => 'accountant']);
+        Sanctum::actingAs($accountant, ['*']);
+        $this->putJson("/api/v1/projects/{$this->project->id}/finance/expenses/{$expenseId}/validate")->assertStatus(200);
+
+        $response = $this->getJson("/api/v1/projects/{$this->project->id}/finance/indicators")->assertStatus(200);
+
+        $response->assertJsonPath('data.tef_percent', 40)
+            ->assertJsonPath('data.tep_percent', 50)
+            ->assertJsonPath('data.completed_activities', 1)
+            ->assertJsonPath('data.total_activities', 2)
+            ->assertJsonPath('data.ipc', 1.25)
+            ->assertJsonPath('data.ipc_status', 'green');
+    }
+
+    public function test_indicators_is_readable_by_partner_but_not_field_agent(): void
+    {
+        $partner = User::factory()->create(['org_id' => $this->project->org_id, 'role' => 'partner']);
+        $this->project->members()->attach($partner->id);
+        Sanctum::actingAs($partner, ['*']);
+        $this->getJson("/api/v1/projects/{$this->project->id}/finance/indicators")->assertStatus(200);
+
+        $agent = User::factory()->create(['org_id' => $this->project->org_id, 'role' => 'field_agent']);
+        Sanctum::actingAs($agent, ['*']);
+        $this->getJson("/api/v1/projects/{$this->project->id}/finance/indicators")->assertStatus(403);
+    }
+
+    /**
+     * Plan §B.7 — une dépense sans devise précisée (100% de l'historique)
+     * reste identique en tout point : taux 1, montant converti = montant
+     * brut, `spent` incrémenté exactement comme avant.
+     */
+    public function test_expense_without_currency_behaves_exactly_as_before(): void
+    {
+        $expenseId = $this->submitExpenseAsCoordinator(['amount' => 5000]);
+        $this->assertDatabaseHas('expenses', [
+            'id' => $expenseId, 'currency' => null, 'exchange_rate' => '1.000000', 'amount_in_reference_currency' => '5000.00',
+        ]);
+
+        $accountant = User::factory()->create(['org_id' => $this->project->org_id, 'role' => 'accountant']);
+        Sanctum::actingAs($accountant, ['*']);
+        $this->putJson("/api/v1/projects/{$this->project->id}/finance/expenses/{$expenseId}/validate")->assertStatus(200);
+
+        $this->assertDatabaseHas('budget_lines', ['id' => $this->budget->id, 'spent' => 5000]);
+    }
+
+    /**
+     * Plan §B.7 — une dépense en devise étrangère n'a pas encore de taux :
+     * elle est exclue du "committed" tant que le comptable ne l'a pas
+     * converti.
+     */
+    public function test_foreign_currency_expense_is_excluded_from_committed_until_converted(): void
+    {
+        $this->submitExpenseAsCoordinator(['amount' => 1000, 'currency' => 'EUR']);
+
+        $response = $this->getJson("/api/v1/projects/{$this->project->id}/finance/summary")->assertStatus(200);
+        $response->assertJsonPath('summary.total_committed', 0);
+    }
+
+    /**
+     * Plan §B.7 — le comptable est SEUL à pouvoir fixer le taux de change,
+     * et doit le faire pour valider une dépense en devise étrangère.
+     */
+    public function test_validating_a_foreign_currency_expense_requires_an_exchange_rate(): void
+    {
+        $expenseId = $this->submitExpenseAsCoordinator(['amount' => 1000, 'currency' => 'EUR']);
+
+        $accountant = User::factory()->create(['org_id' => $this->project->org_id, 'role' => 'accountant']);
+        Sanctum::actingAs($accountant, ['*']);
+
+        $this->putJson("/api/v1/projects/{$this->project->id}/finance/expenses/{$expenseId}/validate")->assertStatus(422);
+
+        $this->putJson("/api/v1/projects/{$this->project->id}/finance/expenses/{$expenseId}/validate", ['exchange_rate' => 655.957])
+            ->assertStatus(200);
+
+        $this->assertDatabaseHas('expenses', ['id' => $expenseId, 'amount_in_reference_currency' => '655957.00']);
+        $this->assertDatabaseHas('budget_lines', ['id' => $this->budget->id, 'spent' => 655957]);
+    }
+
+    public function test_coordinator_cannot_set_an_exchange_rate(): void
+    {
+        $expenseId = $this->submitExpenseAsCoordinator(['amount' => 1000, 'currency' => 'EUR']);
+
+        Sanctum::actingAs($this->coordinator, ['*']);
+        $this->putJson("/api/v1/projects/{$this->project->id}/finance/expenses/{$expenseId}/validate", ['exchange_rate' => 655.957])
+            ->assertStatus(403);
+    }
 }

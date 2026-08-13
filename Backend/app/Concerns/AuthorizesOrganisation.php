@@ -16,5 +16,13 @@ trait AuthorizesOrganisation
         if ($project->org_id !== auth()->user()->org_id && auth()->user()->role !== 'super_admin') {
             abort(403, 'Unauthorized access to this project');
         }
+
+        // Plan (finance avancée) §C — organisation-level isolation is not
+        // enough for partner/bailleur accounts: a funder must only reach the
+        // project(s) they actually fund, never every project in the org.
+        // Every other role keeps exactly its prior (org-wide) access.
+        if (auth()->user()->role === 'partner' && ! $project->members()->where('users.id', auth()->id())->exists()) {
+            abort(403, 'Unauthorized access to this project');
+        }
     }
 }

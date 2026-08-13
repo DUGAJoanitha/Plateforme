@@ -20,9 +20,9 @@ class ReportGenerationService
     {
     }
 
-    public function generate(Project $project, string $type, string $format = 'pdf', ?int $userId = null, ?string $title = null): Report
+    public function generate(Project $project, string $type, string $format = 'pdf', ?int $userId = null, ?string $title = null, ?string $dueDate = null): Report
     {
-        $project->load(['organisation', 'activities', 'kpis', 'budgetLines.expenses', 'risks']);
+        $project->load(['organisation', 'activities', 'kpis', 'budgetLines.expenses.attachments', 'risks']);
 
         $totalActivities = $project->activities->count();
         $completedActs = $project->activities->where('status', 'completed')->count();
@@ -66,6 +66,7 @@ class ReportGenerationService
             'project_id' => $project->id,
             'user_id' => $userId,
             'title' => $reportTitle,
+            'due_date' => $dueDate,
             'type' => $type,
             'status' => 'pending',
             'parameters' => ['type' => $type],
@@ -80,6 +81,20 @@ class ReportGenerationService
             'kpis' => in_array($type, ['summary', 'full']) ? $project->kpis : collect(),
             'budgetLines' => in_array($type, ['financial', 'full']) ? $project->budgetLines : collect(),
             'risks' => $this->selectRisksForReport($project, $type),
+            // Plan §6.4 — détail dépense par dépense (avec pièces jointes),
+            // réservé à 'funder' : les autres types restent au niveau des
+            // lignes budgétaires (voir 'budgetLines' ci-dessus). category est
+            // dénormalisée ici plutôt que via $expense->budgetLine — cette
+            // relation belongsTo n'est pas peuplée par l'eager load
+            // budgetLines.expenses (hasMany) ci-dessus, la remonter coûterait
+            // une requête par dépense.
+            'funderExpenses' => $type === 'funder'
+                ? $project->budgetLines->flatMap(fn ($line) => $line->expenses->map(function ($expense) use ($line) {
+                    $expense->budget_line_category = $line->category;
+
+                    return $expense;
+                }))->sortByDesc('created_at')->values()
+                : collect(),
         ];
 
         try {

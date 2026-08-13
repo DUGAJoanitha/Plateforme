@@ -29,6 +29,9 @@ const props = defineProps({
   unit: { type: String, default: '' },
   height: { type: Number, default: 220 },
   showLegend: { type: Boolean, default: false },
+  // §5.3 — empile les séries (barres par dimension) plutôt que de les placer
+  // côte à côte. Off par défaut: aucun graphique existant n'est affecté.
+  stacked: { type: Boolean, default: false },
 })
 
 const chartData = computed(() => ({
@@ -39,6 +42,7 @@ const chartData = computed(() => ({
     backgroundColor: d.color,
     borderRadius: 6,
     maxBarThickness: 36,
+    stack: props.stacked ? 'stack' : undefined,
   })),
 }))
 
@@ -54,8 +58,8 @@ const chartOptions = computed(() => ({
     },
   },
   scales: {
-    x: { grid: { display: false }, ticks: { color: '#8a9099', font: { size: 10 } } },
-    y: { grid: { color: '#e7e8ea' }, ticks: { color: '#8a9099', font: { size: 10 } } },
+    x: { grid: { display: false }, ticks: { color: '#8a9099', font: { size: 10 } }, stacked: props.stacked },
+    y: { grid: { color: '#e7e8ea' }, ticks: { color: '#8a9099', font: { size: 10 } }, stacked: props.stacked, beginAtZero: props.stacked },
   },
 }))
 </script>

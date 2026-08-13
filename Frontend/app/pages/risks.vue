@@ -1,5 +1,21 @@
 <template>
   <div class="p-6 md:p-8 space-y-8 antialiased">
+    <!-- §5.4 — onglet Hypothèses à côté de l'onglet Risques existant (l'UI
+         Risques ci-dessous reste intégralement inchangée) -->
+    <div class="flex rounded-lg overflow-hidden w-fit" style="border:1px solid #e7e8ea">
+      <button
+        class="px-4 py-2 text-sm font-semibold"
+        :style="tab === 'risks' ? 'background:#16215a;color:#fff' : 'background:transparent;color:#16215a'"
+        @click="tab = 'risks'"
+      >Risques</button>
+      <button
+        class="px-4 py-2 text-sm font-semibold"
+        :style="tab === 'assumptions' ? 'background:#16215a;color:#fff' : 'background:transparent;color:#16215a'"
+        @click="tab = 'assumptions'"
+      >Hypothèses</button>
+    </div>
+
+    <template v-if="tab === 'risks'">
     <div class="page-header">
       <div>
         <h1 class="page-title" style="text-wrap: balance;">Gestion des Risques</h1>
@@ -201,6 +217,151 @@
         </table>
       </div>
     </div>
+    </template>
+
+    <!-- §5.4 — onglet Hypothèses (concept distinct des risques, pattern
+         Assumption/AssumptionHistory côté backend) -->
+    <template v-else>
+      <div class="page-header">
+        <div>
+          <h1 class="page-title" style="text-wrap: balance;">Hypothèses</h1>
+          <p class="page-subtitle" style="text-wrap: pretty;">Enregistrez et suivez les hypothèses de vos projets et leurs plans de contingence.</p>
+        </div>
+        <button class="btn-primary" :disabled="!selectedProjectId" @click="openAssumptionCreate">
+          <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 4v16m8-8H4" />
+          </svg>
+          Ajouter une Hypothèse
+        </button>
+      </div>
+
+      <!-- Project selector (shared with the Risks tab) -->
+      <div class="flex items-center justify-between gap-3">
+        <div class="flex items-center gap-3">
+          <label class="text-xs font-semibold text-on-surface">Projet</label>
+          <select v-model="selectedProjectId" class="input-field w-auto min-w-[260px]" style="padding-top:8px;padding-bottom:8px" @change="loadAssumptions">
+            <option v-for="p in projects" :key="p.id" :value="p.id">{{ p.name }}</option>
+          </select>
+        </div>
+      </div>
+
+      <!-- Assumption charts -->
+      <div v-if="selectedProjectId" class="grid grid-cols-1 md:grid-cols-2 gap-4">
+        <BarChartWidget
+          title="Hypothèses par statut"
+          :labels="['Valide', 'À risque', 'Invalidée']"
+          :datasets="[{ label: 'Hypothèses', data: assumptionStatusCounts, color: ['#2e7d32', '#c9963a', '#ba1a1a'] }]"
+        />
+        <div class="card">
+          <h2 class="font-display font-semibold text-sm text-on-surface mb-2">Répartition</h2>
+          <p class="text-sm" style="color:#8a9099">Les hypothèses invalides sont suivies dans l'historique ci-dessous.</p>
+        </div>
+      </div>
+
+      <!-- Assumption form -->
+      <div v-if="assumptionFormOpen" class="card space-y-4">
+        <h2 class="font-display font-semibold text-sm text-on-surface">{{ assumptionEditingId ? 'Modifier l\'hypothèse' : 'Ajouter une hypothèse' }}</h2>
+        <div>
+          <label class="block text-xs font-semibold text-on-surface mb-1.5">Description</label>
+          <textarea v-model="assumptionForm.description" class="input-field" rows="2" placeholder="Décrivez l'hypothèse"></textarea>
+        </div>
+        <div>
+          <label class="block text-xs font-semibold text-on-surface mb-1.5">Objectif associé (optionnel)</label>
+          <select v-model="assumptionForm.goal_id" class="input-field">
+            <option :value="null">Aucun</option>
+            <option v-for="g in goals" :key="g.id" :value="g.id">{{ g.title }}</option>
+          </select>
+        </div>
+        <div>
+          <label class="block text-xs font-semibold text-on-surface mb-1.5">Plan de contingence (optionnel)</label>
+          <textarea v-model="assumptionForm.contingency_plan" class="input-field" rows="2" placeholder="Que ferez-vous si cette hypothèse se vérifie autrement ?"></textarea>
+        </div>
+        <div>
+          <label class="block text-xs font-semibold text-on-surface mb-1.5">Statut</label>
+          <select v-model="assumptionForm.status" class="input-field">
+            <option value="valid">Valide</option>
+            <option value="at_risk">À risque</option>
+            <option value="invalidated">Invalidée</option>
+          </select>
+        </div>
+        <p v-if="assumptionFormError" class="text-xs font-medium" style="color:#ba1a1a">{{ assumptionFormError }}</p>
+        <div class="flex gap-2">
+          <button class="btn-primary" :disabled="savingAssumption" @click="saveAssumption">
+            {{ savingAssumption ? 'Enregistrement...' : (assumptionEditingId ? 'Enregistrer' : 'Ajouter') }}
+          </button>
+          <button class="btn-secondary" @click="assumptionFormOpen = false">Annuler</button>
+        </div>
+      </div>
+
+      <!-- Assumptions table -->
+      <div class="table-container">
+        <div class="px-6 py-5 flex items-center justify-between" style="border-bottom:1px solid #e7e8ea">
+          <h2 class="font-bold text-on-surface" style="text-wrap: balance;">Registre des Hypothèses</h2>
+        </div>
+        <div class="overflow-x-auto">
+          <table class="w-full text-left border-collapse">
+            <thead>
+              <tr>
+                <th class="table-header">Hypothèse</th>
+                <th class="table-header">Objectif</th>
+                <th class="table-header">Statut</th>
+                <th class="table-header">Historique</th>
+                <th class="table-header"></th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-if="loadingAssumptions">
+                <td class="px-6 py-4 text-sm" colspan="5" style="color:#8a9099">Chargement...</td>
+              </tr>
+              <tr v-else-if="!assumptions.length">
+                <td class="px-6 py-4 text-sm" colspan="5" style="color:#8a9099">Aucune hypothèse enregistrée pour ce projet.</td>
+              </tr>
+              <tr v-for="a in assumptions" v-else :key="a.id" class="table-row">
+                <td class="px-6 py-4">
+                  <p class="text-sm font-bold text-on-surface" style="text-wrap: balance;">{{ a.description }}</p>
+                  <p v-if="a.contingency_plan" class="text-xs mt-1" style="color:#8a9099;text-wrap: pretty;">Contingence : {{ a.contingency_plan }}</p>
+                </td>
+                <td class="px-6 py-4 text-sm text-on-surface">{{ a.goal || '—' }}</td>
+                <td class="px-6 py-4">
+                  <select
+                    v-if="isManager"
+                    :value="a.status" class="text-xs rounded-md px-2 py-1" style="background:#ffffff;border:1px solid #e7e8ea"
+                    @change="updateAssumptionStatus(a, $event.target.value)">
+                    <option value="valid">Valide</option>
+                    <option value="at_risk">À risque</option>
+                    <option value="invalidated">Invalidée</option>
+                  </select>
+                  <span v-else :class="['badge', assumptionStatusBadge(a.status)]">{{ assumptionStatusLabel(a.status) }}</span>
+                </td>
+                <td class="px-6 py-4">
+                  <div v-if="a.history && a.history.length" class="space-y-1">
+                    <p v-for="(h, i) in a.history" :key="i" class="text-xs" style="color:#8a9099">
+                      {{ assumptionStatusLabel(h.previous_status) }} → {{ assumptionStatusLabel(h.new_status) }}
+                      <span v-if="h.note"> — {{ h.note }}</span>
+                    </p>
+                  </div>
+                  <span v-else class="text-xs" style="color:#c7cbd1">Aucun changement</span>
+                </td>
+                <td class="px-6 py-4 text-right">
+                  <div class="flex items-center justify-end gap-2">
+                    <button v-if="isManager" class="text-xs font-semibold hover:underline" style="color:#8a9099" @click="openAssumptionEdit(a)">
+                      Modifier
+                    </button>
+                    <button
+                      v-if="isManager"
+                      class="hover:text-on-surface transition-colors active:scale-[0.96] min-w-[40px] min-h-[40px] flex items-center justify-center" style="color:#ba1a1a" @click="removeAssumption(a)">
+                      <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" />
+                      </svg>
+                    </button>
+                  </div>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </template>
   </div>
 </template>
 
@@ -233,6 +394,17 @@ const loadingSuggestions = ref(false)
 const regeneratingSuggestions = ref(false)
 const typeRequiredMessage = ref('')
 
+// §5.4 — Hypothèses
+const tab = ref('risks')
+const assumptions = ref([])
+const loadingAssumptions = ref(false)
+const assumptionFormOpen = ref(false)
+const assumptionEditingId = ref(null)
+const savingAssumption = ref(false)
+const assumptionFormError = ref('')
+const goals = ref([])
+const assumptionForm = reactive({ description: '', goal_id: null, status: 'valid', contingency_plan: '' })
+
 // Matches RiskPolicy exactly: update/delete are both coordinator/se_manager/
 // super_admin only — no partial access for any other role on this module.
 const isManager = computed(() => ['coordinator', 'se_manager', 'super_admin'].includes(currentUser.value?.role))
@@ -264,6 +436,101 @@ const levelBadge = (level) => ({
   MEDIUM: 'badge-brand',
   LOW: 'badge-success',
 }[level] || 'badge-neutral')
+
+// §5.4 — Hypothèses
+const assumptionStatusCounts = computed(() => {
+  const byStatus = { valid: 0, at_risk: 0, invalidated: 0 }
+  for (const a of assumptions.value) {
+    if (byStatus[a.status] !== undefined) byStatus[a.status]++
+  }
+  return [byStatus.valid, byStatus.at_risk, byStatus.invalidated]
+})
+
+const assumptionStatusLabels = { valid: 'Valide', at_risk: 'À risque', invalidated: 'Invalidée' }
+const assumptionStatusLabel = (status) => assumptionStatusLabels[status] || status
+const assumptionStatusBadge = (status) => ({
+  valid: 'badge-success',
+  at_risk: 'badge-warning',
+  invalidated: 'badge-error',
+}[status] || 'badge-neutral')
+
+const loadAssumptions = async () => {
+  if (!selectedProjectId.value) {
+    assumptions.value = []
+    return
+  }
+  loadingAssumptions.value = true
+  try {
+    const res = await apiFetch(`/v1/projects/${selectedProjectId.value}/assumptions`)
+    assumptions.value = res.data || []
+  } catch {
+    assumptions.value = []
+  } finally {
+    loadingAssumptions.value = false
+  }
+}
+
+const loadGoals = async () => {
+  if (!selectedProjectId.value) {
+    goals.value = []
+    return
+  }
+  try {
+    const res = await apiFetch(`/v1/projects/${selectedProjectId.value}/goals`)
+    goals.value = res.data || []
+  } catch {
+    goals.value = []
+  }
+}
+
+const openAssumptionCreate = () => {
+  assumptionEditingId.value = null
+  assumptionForm.description = ''
+  assumptionForm.goal_id = null
+  assumptionForm.status = 'valid'
+  assumptionForm.contingency_plan = ''
+  assumptionFormError.value = ''
+  assumptionFormOpen.value = true
+}
+
+const openAssumptionEdit = (a) => {
+  assumptionEditingId.value = a.id
+  assumptionForm.description = a.description || ''
+  assumptionForm.goal_id = a.goal_id ?? null
+  assumptionForm.status = a.status || 'valid'
+  assumptionForm.contingency_plan = a.contingency_plan || ''
+  assumptionFormError.value = ''
+  assumptionFormOpen.value = true
+}
+
+const saveAssumption = async () => {
+  savingAssumption.value = true
+  assumptionFormError.value = ''
+  try {
+    if (assumptionEditingId.value) {
+      await apiFetch(`/v1/assumptions/${assumptionEditingId.value}`, { method: 'PUT', body: { ...assumptionForm } })
+    } else {
+      await apiFetch(`/v1/projects/${selectedProjectId.value}/assumptions`, { method: 'POST', body: { ...assumptionForm } })
+    }
+    assumptionFormOpen.value = false
+    await loadAssumptions()
+  } catch (error) {
+    assumptionFormError.value = error?.data?.message || 'Vérifiez les champs du formulaire.'
+  } finally {
+    savingAssumption.value = false
+  }
+}
+
+const updateAssumptionStatus = async (a, status) => {
+  await apiFetch(`/v1/assumptions/${a.id}`, { method: 'PUT', body: { status } })
+  await loadAssumptions()
+}
+
+const removeAssumption = async (a) => {
+  if (!confirm('Supprimer cette hypothèse ?')) return
+  await apiFetch(`/v1/assumptions/${a.id}`, { method: 'DELETE' })
+  await loadAssumptions()
+}
 
 const loadRisks = async () => {
   typeRequiredMessage.value = ''
@@ -343,7 +610,10 @@ const loadProjects = async () => {
       const route = useRoute()
       const fromQuery = Number(route.query.project)
       selectedProjectId.value = projects.value.some(p => p.id === fromQuery) ? fromQuery : projects.value[0].id
-      await loadRisks()
+      await Promise.all([loadRisks(), loadAssumptions(), loadGoals()])
+
+      // Deep-link ?tab=assumptions (e.g. from the project page)
+      if (route.query.tab === 'assumptions') tab.value = 'assumptions'
 
       const highlightId = Number(route.query.risk)
       if (highlightId && risks.value.some(r => r.id === highlightId)) {

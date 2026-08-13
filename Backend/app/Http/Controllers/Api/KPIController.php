@@ -31,7 +31,7 @@ class KPIController extends \App\Http\Controllers\Controller
         $this->authorizeProject($project);
         $this->authorize('viewAny', KPI::class);
 
-        $query = $project->kpis()->with(['measures', 'budgetLine']);
+        $query = $project->kpis()->with(['measures.breakdowns', 'budgetLine']);
 
         // field_agent only ever sees KPIs linked (via a FieldForm) to a
         // submission tied to one of their assigned activities — see KPIPolicy.
@@ -213,9 +213,43 @@ class KPIController extends \App\Http\Controllers\Controller
     }
 
     /**
-     * Get KPI measurement history
+     * POST /v1/projects/{project}/kpis/{kpi}/measures/{measure}/breakdowns
+     *
+     * §5.3 — désagrégation d'une mesure par dimension (genre, tranche d'âge,
+     * région, catégorie...). Purement additif : kpi_measures.value (le total)
+     * n'est jamais touché, et une mesure sans ventilation reste valide. La
+     * ventilation est RÉÉCRITE en entier (dimension + clé + valeur) : c'est
+     * la seule façon pour le frontend de gérer l'édition sans dépendre d'un
+     * endpoint par ligne.
      */
-    public function history(Project $project, KPI $kpi, Request $request): JsonResponse
+    public function addMeasureBreakdowns(Request $request, Project $project, KPI $kpi, KPIMeasure $measure): JsonResponse
+    {
+        $this->authorizeProject($project);
+        if ($kpi->project_id !== $project->id) abort(404);
+        if ($measure->kpi_id !== $kpi->id) abort(404);
+        $this->authorize('addMeasure', $kpi);
+
+        $validated = $request->validate([
+            'breakdowns' => 'required|array',
+            'breakdowns.*.dimension' => 'required|string|max:50',
+            'breakdowns.*.breakdown_key' => 'required|string|max:100',
+            'breakdowns.*.value' => 'required|numeric|min:0',
+        ]);
+
+        $measure->breakdowns()->delete();
+        foreach ($validated['breakdowns'] as $breakdown) {
+            $measure->breakdowns()->create($breakdown);
+        }
+
+        return response()->json([
+            'message' => 'Désagrégation enregistrée avec succès',
+            'data' => $measure->breakdowns()->orderBy('dimension')->get(),
+        ], 200);
+    }
+
+    /**
+     * Get KPI measurement history
+     */    public function history(Project $project, KPI $kpi, Request $request): JsonResponse
     {
         $this->authorizeProject($project);
         if ($kpi->project_id !== $project->id) abort(404);
@@ -231,7 +265,7 @@ class KPIController extends \App\Http\Controllers\Controller
             ]);
         }
 
-        $measures = $query->orderBy('collected_at', 'desc')->paginate(50);
+        $measures = $query->with('breakdowns')->orderBy('collected_at', 'desc')->paginate(50);
 
         return response()->json([
             'data' => $measures,

@@ -38,6 +38,9 @@ class ReportPermissionsTest extends TestCase
     private function loginAs(string $role): User
     {
         $user = User::factory()->create(['org_id' => $this->org->id, 'role' => $role]);
+        // partner/bailleur is scoped to project(s) it funds (authorizeProject);
+        // membership is a no-op for every other role, which stays org-scoped.
+        $this->project->members()->syncWithoutDetaching([$user->id]);
         Sanctum::actingAs($user, ['*']);
 
         return $user;

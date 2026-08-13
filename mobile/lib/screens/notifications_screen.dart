@@ -22,8 +22,11 @@ class NotificationsScreen extends StatefulWidget {
 class _NotificationsScreenState extends State<NotificationsScreen> {
   List<Map<String, dynamic>> _notifications = [];
   bool _loading = true;
+  bool _loadingMore = false;
   String? _error;
   bool _unreadOnly = false;
+  int _page = 1;
+  int _lastPage = 1;
   StreamSubscription? _realtimeSubscription;
 
   static const _typeIcons = {
@@ -74,15 +77,38 @@ class _NotificationsScreenState extends State<NotificationsScreen> {
     });
 
     try {
-      final items = await NotificationService.instance.list(perPage: 50);
+      final result = await NotificationService.instance.listWithMeta(perPage: 50);
       if (!mounted) return;
-      setState(() => _notifications = items);
+      setState(() {
+        _notifications = result.items;
+        _page = result.currentPage;
+        _lastPage = result.lastPage;
+      });
     } on ApiException catch (e) {
       setState(() => _error = e.message);
     } catch (_) {
       setState(() => _error = 'Impossible de charger les notifications.');
     } finally {
       if (mounted) setState(() => _loading = false);
+    }
+  }
+
+  Future<void> _loadMore() async {
+    setState(() => _loadingMore = true);
+    try {
+      final result = await NotificationService.instance.listWithMeta(perPage: 50, page: _page + 1);
+      if (!mounted) return;
+      setState(() {
+        _notifications = [..._notifications, ...result.items];
+        _page = result.currentPage;
+        _lastPage = result.lastPage;
+      });
+    } on ApiException catch (e) {
+      if (mounted) setState(() => _error = e.message);
+    } catch (_) {
+      // Keep the current list intact on failure.
+    } finally {
+      if (mounted) setState(() => _loadingMore = false);
     }
   }
 
@@ -180,11 +206,32 @@ class _NotificationsScreenState extends State<NotificationsScreen> {
                           )
                         else
                           for (final n in items) _buildItem(n),
+                        if (_page < _lastPage) _buildLoadMore(),
                       ],
                     ),
             ),
           ),
         ],
+      ),
+    );
+  }
+
+  Widget _buildLoadMore() {
+    return Padding(
+      padding: const EdgeInsets.only(top: 4, bottom: 8),
+      child: Center(
+        child: OutlinedButton(
+          onPressed: _loadingMore ? null : _loadMore,
+          style: OutlinedButton.styleFrom(
+            foregroundColor: AppColors.brandTeal,
+            side: const BorderSide(color: AppColors.outline),
+            padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 10),
+          ),
+          child: Text(
+            _loadingMore ? 'Chargement...' : 'Voir plus',
+            style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
+          ),
+        ),
       ),
     );
   }

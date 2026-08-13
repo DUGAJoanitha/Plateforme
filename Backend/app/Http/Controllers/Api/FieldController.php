@@ -130,7 +130,9 @@ class FieldController extends \App\Http\Controllers\Controller
             'gps_lng' => 'nullable|numeric|between:-180,180',
             'captured_at' => 'nullable|date',
             'photos' => 'nullable|array',
-            'photos.*' => 'nullable|file|mimes:jpg,jpeg,png|max:5120',
+            // Plan §8.1 — pdf ajouté aux formats acceptés (upload de document
+            // sur mobile) ; aucun format existant n'est retiré.
+            'photos.*' => 'nullable|file|mimes:jpg,jpeg,png,pdf|max:10240',
             'signature' => 'nullable|file|mimes:jpg,jpeg,png|max:2048',
             'activity_id' => 'nullable|exists:activities,id',
         ]);
@@ -339,6 +341,11 @@ class FieldController extends \App\Http\Controllers\Controller
 
         $submission->validate();
         $this->recordKpiMeasureFromSubmission($submission, $project);
+        // Plan §G — the only path that actually closes the linked activity
+        // out: the anti-fraud job/clearFlag only ever get it as far as
+        // 'awaiting_validation' now (see FieldSubmission::
+        // markLinkedActivityAwaitingValidation()).
+        $submission->completeLinkedActivity();
 
         return response()->json([
             'message' => 'Submission validated successfully',
@@ -430,6 +437,21 @@ class FieldController extends \App\Http\Controllers\Controller
             'validation_notes' => $validated['reason'],
         ]);
 
+        // Plan §G — bounce the linked activity back to work-in-progress: a
+        // rejection means the evidence wasn't good enough, so 'awaiting_
+        // validation' can't stand (only ever set there by the agent's own
+        // submission, never touched otherwise). Never touches a
+        // 'completed'/'cancelled' activity — a rejection reaching this late
+        // (e.g. re-review after another submission already closed it) must
+        // not reopen a decision already made through a different submission.
+        $activityId = $submission->form?->activity_id;
+        if ($activityId !== null) {
+            $activity = Activity::find($activityId);
+            if ($activity && $activity->status === 'awaiting_validation') {
+                $activity->update(['status' => 'in_progress']);
+            }
+        }
+
         return response()->json([
             'message' => 'Submission rejected',
             'data' => $submission,
@@ -467,8 +489,10 @@ class FieldController extends \App\Http\Controllers\Controller
 
         // The flag turning out to be a false positive is the same outcome
         // as the anti-fraud job passing it cleanly the first time — see
-        // FieldSubmission::completeLinkedActivity().
-        $submission->completeLinkedActivity();
+        // FieldSubmission::markLinkedActivityAwaitingValidation(). Still
+        // requires the Responsable S&E's explicit validateSubmission() to
+        // actually close the activity out.
+        $submission->markLinkedActivityAwaitingValidation();
 
         return response()->json([
             'message' => 'Fraud flag cleared',

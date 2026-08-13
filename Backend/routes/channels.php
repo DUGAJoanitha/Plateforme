@@ -1,5 +1,6 @@
 <?php
 
+use App\Models\Project;
 use App\Models\User;
 use Illuminate\Support\Facades\Broadcast;
 
@@ -24,4 +25,28 @@ Broadcast::channel('user.{userId}', function (User $user, int $userId) {
  */
 Broadcast::channel('organisation.{orgId}', function (User $user, int $orgId) {
     return $user->org_id === $orgId || $user->role === 'super_admin';
+});
+
+/**
+ * Plan §4.3 — live activity progress/status updates (ActivityProgressUpdated/
+ * ActivityStatusChanged), scoped per-project rather than org-wide so a
+ * client only subscribes to the one project page it has open. Same access
+ * rule as AuthorizesOrganisation::authorizeProject(): same org (or
+ * super_admin), and for partner specifically, actual project membership —
+ * repeated here rather than reused because that trait is controller-only
+ * (relies on abort()), not callable from a channel closure.
+ */
+Broadcast::channel('project.{projectId}', function (User $user, int $projectId) {
+    $project = Project::find($projectId);
+    if (!$project) {
+        return false;
+    }
+    if ($project->org_id !== $user->org_id && $user->role !== 'super_admin') {
+        return false;
+    }
+    if ($user->role === 'partner' && !$project->members()->where('users.id', $user->id)->exists()) {
+        return false;
+    }
+
+    return true;
 });

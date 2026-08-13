@@ -78,7 +78,8 @@
       <div v-else v-for="p in overview" :key="p.id" class="card">
         <div class="flex items-start justify-between mb-3">
           <h3 class="font-display font-bold text-sm" style="color:#16215a">{{ p.name }}</h3>
-          <span class="badge" :class="p.risk_score >= 50 ? 'badge-error' : 'badge-success'">Risque {{ Math.round(p.risk_score || 0) }}</span>
+          <!-- Plan §3.4 — HealthBadge unifié (remplace le badge 2 couleurs). -->
+          <HealthBadge :risk-score="p.risk_score || 0" />
         </div>
         <div class="mb-3">
           <div class="flex justify-between text-xs mb-1"><span style="color:#8a9099">Avancement</span><span class="font-mono-label font-semibold" style="color:#16215a">{{ p['progress_%'] }}%</span></div>

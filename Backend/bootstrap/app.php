@@ -22,6 +22,18 @@ return Application::configure(basePath: dirname(__DIR__))
             'password.changed' => EnsurePasswordIsChanged::class,
             'onboarding.completed' => EnsureOnboardingIsComplete::class,
         ]);
+
+        // ApplicationBuilder::withMiddleware() always seeds a default
+        // redirectGuestsTo(fn () => route('login')) before this callback
+        // runs — fine for the web starter kits it's meant for, fatal here:
+        // this is a pure JSON API with no 'login' named route at all. Any
+        // unauthenticated request that doesn't explicitly send
+        // Accept: application/json (e.g. a plain browser hit, or a client
+        // like PowerShell's Invoke-RestMethod) hit Authenticate::
+        // redirectTo() -> route('login') -> RouteNotFoundException, a 500
+        // instead of the intended 401. Returning null here restores the
+        // framework's normal unauthenticated-JSON-response behavior.
+        $middleware->redirectGuestsTo(fn () => null);
     })
     ->withExceptions(function (Exceptions $exceptions) {
         // This is a pure JSON API — always respond with JSON on /api/*, even if the

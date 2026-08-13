@@ -1,32 +1,36 @@
 <?php
 
-use App\Http\Controllers\Api\AIController;
-use App\Http\Controllers\Api\ReportController;
-use App\Http\Controllers\Auth\AuthController;
-use App\Http\Controllers\Auth\PasswordResetController;
-use App\Http\Controllers\Auth\TwoFactorController;
-use App\Http\Controllers\Auth\TrustedDeviceController;
-use App\Http\Controllers\Api\OrganisationController;
-use App\Http\Controllers\Api\ProjectController;
-use App\Http\Controllers\Api\KPIController;
-use App\Http\Controllers\Api\FinanceController;
 use App\Http\Controllers\Api\ActivityController;
-use App\Http\Controllers\Api\FieldController;
-use App\Http\Controllers\Api\RiskController;
-use App\Http\Controllers\Api\UserController;
-use App\Http\Controllers\Api\NotificationController;
+use App\Http\Controllers\Api\AIController;
+use App\Http\Controllers\Api\CheckInController;
 use App\Http\Controllers\Api\CommentController;
 use App\Http\Controllers\Api\DashboardController;
-use App\Http\Controllers\Api\OnboardingController;
-use App\Http\Controllers\Api\NoteController;
-use App\Http\Controllers\Api\PersonalTaskController;
-use App\Http\Controllers\Api\MyWorkController;
-use App\Http\Controllers\Api\CheckInController;
-use App\Http\Controllers\Api\ReportInsightsController;
+use App\Http\Controllers\Api\FieldController;
+use App\Http\Controllers\Api\FinanceController;
+use App\Http\Controllers\Api\FunderController;
 use App\Http\Controllers\Api\GoalController;
 use App\Http\Controllers\Api\GoalGroupController;
+use App\Http\Controllers\Api\KPIController;
+use App\Http\Controllers\Api\MyWorkController;
+use App\Http\Controllers\Api\NoteController;
+use App\Http\Controllers\Api\NotificationController;
+use App\Http\Controllers\Api\OnboardingController;
+use App\Http\Controllers\Api\OrganisationController;
+use App\Http\Controllers\Api\PersonalTaskController;
 use App\Http\Controllers\Api\ProgrammeController;
-use Illuminate\Http\Request;
+use App\Http\Controllers\Api\ProjectController;
+use App\Http\Controllers\Api\ReportController;
+use App\Http\Controllers\Api\ReportInsightsController;
+use App\Http\Controllers\Api\RiskController;
+use App\Http\Controllers\Api\AssumptionController;
+use App\Http\Controllers\Api\LogframeEntryController;
+use App\Http\Controllers\Api\TreasuryJournalController;
+use App\Http\Controllers\Api\UserController;
+use App\Http\Controllers\Auth\AuthController;
+use App\Http\Controllers\Auth\PasswordResetController;
+use App\Http\Controllers\Auth\TrustedDeviceController;
+use App\Http\Controllers\Auth\TwoFactorController;
+use App\Models\Project;
 use Illuminate\Support\Facades\Broadcast;
 use Illuminate\Support\Facades\Route;
 
@@ -35,7 +39,6 @@ use Illuminate\Support\Facades\Route;
  * PUBLIC ROUTES (No Authentication Required)
  * ============================================
  */
-
 Route::prefix('v1/auth')->group(function () {
     Route::post('/register', [AuthController::class, 'register']);
     Route::post('/login', [AuthController::class, 'login'])->middleware('throttle:5,1');
@@ -58,7 +61,6 @@ Broadcast::routes(['middleware' => ['auth:sanctum', 'abilities:*']]);
  * PROTECTED ROUTES (Authentication Required)
  * ============================================
  */
-
 Route::middleware(['auth:sanctum'])->prefix('v1')->group(function () {
 
     // Reachable with a 2FA-pending temp_token (empty/'2fa-pending' ability only) — see
@@ -152,6 +154,7 @@ Route::middleware(['auth:sanctum', 'abilities:*', 'password.changed', 'onboardin
         Route::delete('/{programme}', [ProgrammeController::class, 'destroy']);
         Route::put('/{programme}/members', [ProgrammeController::class, 'syncMembers']);
         Route::get('/{programme}/kpis/aggregated', [ProgrammeController::class, 'aggregatedKpis']);
+        Route::get('/{programme}/execution-overview', [ProgrammeController::class, 'executionOverview']);
     });
 
     // ========== NOTIFICATIONS ==========
@@ -189,6 +192,12 @@ Route::middleware(['auth:sanctum', 'abilities:*', 'password.changed', 'onboardin
     Route::get('/project-types', [ProjectController::class, 'types']);
 
     // ========== PROJECTS ==========
+    // Plan §2.1 — bind dédié pour la restauration : le route model binding
+    // standard exclut les modèles soft-deletés (404), or restore() a besoin
+    // de retrouver un projet archivé. Scopé à ce paramètre uniquement —
+    // show/update/destroy gardent le binding strict par défaut.
+    Route::bind('trashedProject', fn (string $value) => Project::withTrashed()->findOrFail($value));
+
     Route::prefix('projects')->group(function () {
         Route::get('/', [ProjectController::class, 'index']);
         Route::post('/', [ProjectController::class, 'store']);
@@ -200,6 +209,7 @@ Route::middleware(['auth:sanctum', 'abilities:*', 'password.changed', 'onboardin
         Route::post('/{project}/duplicate', [ProjectController::class, 'duplicate']);
         Route::post('/{project}/team', [ProjectController::class, 'addTeamMember']);
         Route::delete('/{project}/team/{user}', [ProjectController::class, 'removeTeamMember']);
+        Route::post('/{trashedProject}/restore', [ProjectController::class, 'restore']);
 
         // ========== ACTIVITIES (nested) ==========
         Route::prefix('{project}/activities')->group(function () {
@@ -235,6 +245,7 @@ Route::middleware(['auth:sanctum', 'abilities:*', 'password.changed', 'onboardin
             Route::post('/generate-suggestions', [KPIController::class, 'generateSuggestions']);
             Route::put('/{kpi}', [KPIController::class, 'update']);
             Route::post('/{kpi}/measures', [KPIController::class, 'addMeasure']);
+            Route::post('/{kpi}/measures/{measure}/breakdowns', [KPIController::class, 'addMeasureBreakdowns']);
             Route::get('/{kpi}/history', [KPIController::class, 'history']);
             Route::get('/{kpi}/performance', [KPIController::class, 'performance']);
             Route::delete('/{kpi}', [KPIController::class, 'destroy']);
@@ -244,14 +255,33 @@ Route::middleware(['auth:sanctum', 'abilities:*', 'password.changed', 'onboardin
         Route::prefix('{project}/finance')->group(function () {
             Route::get('/budgets', [FinanceController::class, 'budgets']);
             Route::post('/budgets', [FinanceController::class, 'storeBudget']);
+            // Plan §6.3 — bascule du blocage budgétaire sur une ligne.
+            Route::put('/budgets/{budget}', [FinanceController::class, 'updateBudget']);
             Route::get('/summary', [FinanceController::class, 'summary']);
             Route::get('/monthly-series', [FinanceController::class, 'monthlySeries']);
+            // Plan §B.5 — TEF/TEB/burn rate/IPC : indicateurs S&E hybrides
+            // finance × avancement physique.
+            Route::get('/indicators', [FinanceController::class, 'indicators']);
             Route::get('/expenses', [FinanceController::class, 'expenses']);
             Route::post('/budgets/{budget}/expenses', [FinanceController::class, 'submitExpense']);
             Route::put('/expenses/{expense}/validate', [FinanceController::class, 'validateExpense']);
             Route::put('/expenses/{expense}/reject', [FinanceController::class, 'rejectExpense']);
+            // Plan §6.2 — pièces jointes multiples sur une dépense.
+            Route::post('/expenses/{expense}/attachments', [FinanceController::class, 'storeAttachments']);
+            // Plan §6.3 — réallocations budgétaires (demande → décision).
+            Route::get('/reallocations', [FinanceController::class, 'reallocationRequests']);
+            Route::post('/reallocations', [FinanceController::class, 'requestReallocation']);
+            Route::put('/reallocations/{reallocation}', [FinanceController::class, 'decideReallocation']);
             Route::get('/suggestions', [FinanceController::class, 'budgetSuggestions']);
             Route::post('/generate-suggestions', [FinanceController::class, 'generateBudgetSuggestions']);
+        });
+
+        // ========== JOURNAUX DE TRÉSORERIE (nested) — Plan §B.8 ==========
+        Route::prefix('{project}/treasury-journals')->group(function () {
+            Route::get('/', [TreasuryJournalController::class, 'index']);
+            Route::post('/', [TreasuryJournalController::class, 'store']);
+            Route::put('/{journal}', [TreasuryJournalController::class, 'update']);
+            Route::delete('/{journal}', [TreasuryJournalController::class, 'destroy']);
         });
 
         // ========== FIELD FORMS & SUBMISSIONS (nested) ==========
@@ -317,6 +347,38 @@ Route::middleware(['auth:sanctum', 'abilities:*', 'password.changed', 'onboardin
             Route::get('/suggestions', [RiskController::class, 'suggestions']);
             Route::post('/generate-suggestions', [RiskController::class, 'generateSuggestions']);
         });
+
+        // ========== ASSUMPTIONS (nested under project) — §5.4 ==========
+        Route::prefix('{project}/assumptions')->group(function () {
+            Route::get('/', [AssumptionController::class, 'index']);
+            Route::post('/', [AssumptionController::class, 'store']);
+        });
+
+        // ========== LOGFRAME (nested under project) — §5.2 ==========
+        Route::prefix('{project}/logframe')->group(function () {
+            Route::get('/', [LogframeEntryController::class, 'index']);
+            Route::post('/', [LogframeEntryController::class, 'store']);
+            Route::put('/{entry}', [LogframeEntryController::class, 'update']);
+            Route::delete('/{entry}', [LogframeEntryController::class, 'destroy']);
+        });
+
+        // ========== BAILLEURS & TRANCHES (nested under project) — Plan §B.6 ==========
+        Route::prefix('{project}/funders')->group(function () {
+            Route::get('/', [FunderController::class, 'index']);
+            Route::post('/', [FunderController::class, 'store']);
+            Route::put('/{projectFunder}', [FunderController::class, 'update']);
+            Route::delete('/{projectFunder}', [FunderController::class, 'destroy']);
+            Route::post('/{projectFunder}/tranches', [FunderController::class, 'storeTranche']);
+            Route::put('/{projectFunder}/tranches/{tranche}', [FunderController::class, 'updateTranche']);
+            Route::delete('/{projectFunder}/tranches/{tranche}', [FunderController::class, 'destroyTranche']);
+        });
+    });
+
+    // Assumption update/delete operate on the assumption itself (project scoping enforced in controller)
+    Route::prefix('assumptions')->group(function () {
+        Route::get('/{assumption}', [AssumptionController::class, 'show']);
+        Route::put('/{assumption}', [AssumptionController::class, 'update']);
+        Route::delete('/{assumption}', [AssumptionController::class, 'destroy']);
     });
 
     // Risk update/delete operate on the risk itself (project scoping enforced in controller)
@@ -379,8 +441,7 @@ Route::middleware(['auth:sanctum', 'abilities:*', 'password.changed', 'onboardin
 // Health check endpoint
 Route::get('/health', function () {
     return response()->json([
-        'status'    => 'healthy',
+        'status' => 'healthy',
         'timestamp' => now(),
     ]);
 });
-

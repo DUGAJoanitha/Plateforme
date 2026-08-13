@@ -62,6 +62,6 @@ class ValidateFieldSubmissionEvidenceJob implements ShouldQueue
             return;
         }
 
-        $submission->completeLinkedActivity();
+        $submission->markLinkedActivityAwaitingValidation();
     }
 }

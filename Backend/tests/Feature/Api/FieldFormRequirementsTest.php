@@ -130,4 +130,21 @@ class FieldFormRequirementsTest extends TestCase
             'data_json' => json_encode(['note' => 'x']),
         ])->assertStatus(201);
     }
+
+    public function test_submission_accepts_a_pdf_document_alongside_photos(): void
+    {
+        // Plan §8.1 — les documents (PDF) sont acceptés dans le champ photos,
+        // sans retirer les formats image existants.
+        $form = FieldForm::factory()->create(['project_id' => $this->project->id]);
+        Sanctum::actingAs($this->agent, ['*']);
+
+        $this->postJson("/api/v1/projects/{$this->project->id}/field/forms/{$form->id}/submit", [
+            'data_json' => json_encode(['note' => 'avec justificatif']),
+            'photos' => [
+                UploadedFile::fake()->image('photo_terrain.jpg'),
+                UploadedFile::fake()->create('rapport.pdf', 100, 'application/pdf'),
+            ],
+        ])->assertStatus(201)
+          ->assertJsonCount(2, 'data.photo_urls');
+    }
 }

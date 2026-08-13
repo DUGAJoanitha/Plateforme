@@ -1,3 +1,4 @@
+import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:image_picker/image_picker.dart';
 
@@ -25,12 +26,15 @@ class _ExpenseSubmissionScreenState extends State<ExpenseSubmissionScreen> {
 
   List<Map<String, dynamic>> _projects = [];
   List<Map<String, dynamic>> _budgetLines = [];
+  List<Map<String, dynamic>> _activities = [];
   int? _selectedProjectId;
   int? _selectedBudgetLineId;
+  int? _selectedActivityId;
   String? _proofPath;
 
   bool _loadingProjects = true;
   bool _loadingBudgetLines = false;
+  bool _loadingActivities = false;
   bool _submitting = false;
   String? _error;
 
@@ -63,6 +67,7 @@ class _ExpenseSubmissionScreenState extends State<ExpenseSubmissionScreen> {
       });
       if (_selectedProjectId != null) {
         await _loadBudgetLines(_selectedProjectId!);
+        await _loadActivities(_selectedProjectId!);
       }
     } catch (_) {
       if (mounted) {
@@ -70,6 +75,24 @@ class _ExpenseSubmissionScreenState extends State<ExpenseSubmissionScreen> {
       }
     } finally {
       if (mounted) setState(() => _loadingProjects = false);
+    }
+  }
+
+  Future<void> _loadActivities(int projectId) async {
+    setState(() {
+      _loadingActivities = true;
+      _activities = [];
+      _selectedActivityId = -1;
+    });
+    try {
+      final activities =
+          await FinanceService.instance.listActivities(projectId);
+      if (!mounted) return;
+      setState(() => _activities = activities);
+    } catch (_) {
+      if (mounted) setState(() => _activities = []);
+    } finally {
+      if (mounted) setState(() => _loadingActivities = false);
     }
   }
 
@@ -114,6 +137,29 @@ class _ExpenseSubmissionScreenState extends State<ExpenseSubmissionScreen> {
     }
   }
 
+  /// Plan §8.1 — joindre un document (PDF) comme justificatif, en plus du
+  /// flux photo existant. proof_file côté backend accepte déjà
+  /// mimes:pdf,jpg,png,xlsx, donc aucun changement d'API n'est requis.
+  Future<void> _pickProofDocument() async {
+    try {
+      final result = await FilePicker.pickFiles(
+        type: FileType.custom,
+        allowedExtensions: ['pdf'],
+      );
+      if (result != null && result.files.isNotEmpty && result.files.first.path != null) {
+        setState(() => _proofPath = result.files.first.path);
+      }
+    } catch (_) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text("Impossible de joindre le document."),
+          ),
+        );
+      }
+    }
+  }
+
   Future<void> _submit() async {
     if (_submitting) return;
 
@@ -145,6 +191,9 @@ class _ExpenseSubmissionScreenState extends State<ExpenseSubmissionScreen> {
         amount: amount,
         description: _descriptionController.text.trim(),
         proofFilePath: _proofPath,
+        activityId: _selectedActivityId == null || _selectedActivityId == -1
+            ? null
+            : _selectedActivityId,
       );
       if (!mounted) return;
       Navigator.of(context).pop(true);
@@ -222,6 +271,7 @@ class _ExpenseSubmissionScreenState extends State<ExpenseSubmissionScreen> {
                       if (id == null) return;
                       setState(() => _selectedProjectId = id);
                       _loadBudgetLines(id);
+                      _loadActivities(id);
                     },
                   ),
                 const SizedBox(height: 20),
@@ -263,6 +313,52 @@ class _ExpenseSubmissionScreenState extends State<ExpenseSubmissionScreen> {
                         .toList(),
                     onChanged: (id) =>
                         setState(() => _selectedBudgetLineId = id),
+                  ),
+                const SizedBox(height: 20),
+                const Text(
+                  'Activité liée (optionnel)',
+                  style:
+                      TextStyle(fontWeight: FontWeight.bold, fontSize: 14),
+                ),
+                const SizedBox(height: 8),
+                if (_loadingActivities)
+                  const Center(
+                    child: CircularProgressIndicator(
+                      color: AppColors.brandTeal,
+                    ),
+                  )
+                else if (_activities.isEmpty)
+                  const Text(
+                    'Aucune activité pour ce projet.',
+                    style: TextStyle(color: AppColors.textSecondary),
+                  )
+                else
+                  DropdownButtonFormField<int>(
+                    initialValue: _selectedActivityId,
+                    decoration: InputDecoration(
+                      border: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(12),
+                      ),
+                      filled: true,
+                      fillColor: AppColors.surface,
+                    ),
+                    items: [
+                      const DropdownMenuItem<int>(
+                        value: -1,
+                        child: Text('Aucune activité'),
+                      ),
+                      ..._activities.map(
+                        (a) => DropdownMenuItem<int>(
+                          value: a['id'] as int,
+                          child: Text(
+                            a['name'] as String,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                        ),
+                      ),
+                    ],
+                    onChanged: (id) =>
+                        setState(() => _selectedActivityId = id),
                   ),
                 const SizedBox(height: 20),
                 const Text(
@@ -351,6 +447,15 @@ class _ExpenseSubmissionScreenState extends State<ExpenseSubmissionScreen> {
                       ),
                     ),
                   ],
+                ),
+                const SizedBox(height: 8),
+                Align(
+                  alignment: Alignment.centerLeft,
+                  child: OutlinedButton.icon(
+                    onPressed: _pickProofDocument,
+                    icon: const Icon(Icons.picture_as_pdf_outlined, size: 18),
+                    label: const Text('Joindre un document (PDF)'),
+                  ),
                 ),
                 const SizedBox(height: 28),
                 SizedBox(

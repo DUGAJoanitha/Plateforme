@@ -326,4 +326,63 @@ class GoalTest extends TestCase
 
         $this->assertDatabaseHas('activities', ['id' => $untouched->id, 'goal_id' => $otherGoal->id]);
     }
+
+    /**
+     * Plan (fiche projet/finance avancée) §E — chaîne de résultats à 3
+     * niveaux : global (Impact) → specific (Outcome) → result (Résultat
+     * Attendu). Omis, un nouvel objectif reste 'result' (comportement
+     * historique préservé).
+     */
+    public function test_a_new_goal_defaults_to_result_level(): void
+    {
+        Sanctum::actingAs($this->user, ['*']);
+
+        $response = $this->postJson("/api/v1/projects/{$this->project->id}/goals", [
+            'title' => 'Point d\'eau réhabilité',
+        ]);
+
+        $response->assertStatus(201)->assertJsonPath('data.level', 'result');
+    }
+
+    public function test_can_build_a_three_tier_results_chain(): void
+    {
+        Sanctum::actingAs($this->user, ['*']);
+
+        $impact = $this->postJson("/api/v1/projects/{$this->project->id}/goals", [
+            'title' => 'Réduire la pauvreté hydrique',
+            'level' => 'global',
+        ])->assertStatus(201)->json('data');
+
+        $outcome = $this->postJson("/api/v1/projects/{$this->project->id}/goals", [
+            'title' => 'Accès à l\'eau potable amélioré',
+            'level' => 'specific',
+            'parent_goal_id' => $impact['id'],
+        ])->assertStatus(201)->json('data');
+
+        $result = $this->postJson("/api/v1/projects/{$this->project->id}/goals", [
+            'title' => '5 points d\'eau réhabilités',
+            'level' => 'result',
+            'parent_goal_id' => $outcome['id'],
+        ])->assertStatus(201)->json('data');
+
+        $this->assertSame($outcome['id'], $result['parent_goal_id']);
+        $this->assertSame($impact['id'], $outcome['parent_goal_id']);
+    }
+
+    /**
+     * A goal already carrying activities can't be moved off the 'result'
+     * level — those activities structurally require a Résultat Attendu
+     * parent.
+     */
+    public function test_cannot_move_a_goal_with_activities_away_from_result_level(): void
+    {
+        $goal = Goal::factory()->create(['project_id' => $this->project->id]);
+        Activity::factory()->create(['project_id' => $this->project->id, 'goal_id' => $goal->id]);
+
+        Sanctum::actingAs($this->user, ['*']);
+
+        $this->putJson("/api/v1/projects/{$this->project->id}/goals/{$goal->id}", [
+            'level' => 'global',
+        ])->assertStatus(422);
+    }
 }

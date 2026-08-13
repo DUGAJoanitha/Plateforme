@@ -2,6 +2,8 @@
 
 namespace App\Models;
 
+use App\Events\ActivityProgressUpdated;
+use App\Events\ActivityStatusChanged;
 use App\Services\AIService;
 use App\Services\NotificationService;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
@@ -19,6 +21,10 @@ class Activity extends Model
     protected $fillable = [
         'project_id',
         'goal_id',
+        // Plan §F — budget prévu et indicateur liés (additifs, nullable) :
+        // voir budgetLine()/kpi() ci-dessous.
+        'budget_line_id',
+        'kpi_id',
         'name',
         'responsible_id',
         'start_date',
@@ -73,6 +79,25 @@ class Activity extends Model
     public function responsible(): BelongsTo
     {
         return $this->belongsTo(User::class, 'responsible_id');
+    }
+
+    /**
+     * Plan §F — budget prévu de l'activité : distinct de expenses.activity_id
+     * (qui suit les dépenses RÉELLES). Nullable, purement indicatif.
+     */
+    public function budgetLine(): BelongsTo
+    {
+        return $this->belongsTo(BudgetLine::class, 'budget_line_id');
+    }
+
+    /**
+     * Plan §F — indicateur explicitement choisi pour cette activité, en
+     * complément (jamais en remplacement) du KPI 'activity' auto-créé par
+     * Activity::booted() ci-dessous.
+     */
+    public function kpi(): BelongsTo
+    {
+        return $this->belongsTo(KPI::class, 'kpi_id');
     }
 
     /**
@@ -166,6 +191,21 @@ class Activity extends Model
     }
 
     /**
+     * Plan §G — statut intermédiaire entre soumission terrain et clôture
+     * effective : jamais posé sur une activité déjà 'completed'/'cancelled'
+     * (une soumission tardive ou un flag levé après coup ne doit pas rouvrir
+     * ce qui est déjà tranché).
+     */
+    public function markAwaitingValidation(): void
+    {
+        if (in_array($this->status, ['completed', 'cancelled'], true)) {
+            return;
+        }
+
+        $this->update(['status' => 'awaiting_validation']);
+    }
+
+    /**
      * An activity is delayed once its end_date has passed without being completed/cancelled.
      * Referenced by AIService and ReportController for risk scoring and report stats.
      */
@@ -223,6 +263,28 @@ class Activity extends Model
 
             if ($statusChanged || $significantProgressJump) {
                 $activity->notifyUpdateToAssignees();
+            }
+
+            // Plan §4.3 — live push (Reverb), independent of the in-app
+            // Notification rows above: a Gantt/activity list open on
+            // another screen updates immediately, not just on next reload.
+            // Every progress/status write goes through this one hook
+            // (update(), updateProgress(), toggleCompletion(), complete(),
+            // block(), unblock() all funnel through Eloquent's save()), so
+            // dispatching here covers every call site at once instead of
+            // repeating it at each controller action. try/catch mirrors
+            // NotificationService::notifyUser() exactly: a broadcast-server
+            // hiccup (Reverb not running, misconfigured, momentarily down)
+            // must never fail the save that triggered it.
+            try {
+                if ($activity->wasChanged('progress') || $statusChanged) {
+                    event(new ActivityProgressUpdated($activity));
+                }
+                if ($statusChanged) {
+                    event(new ActivityStatusChanged($activity, $activity->getOriginal('status')));
+                }
+            } catch (\Throwable $e) {
+                report($e);
             }
 
             // Automatic closure report: fires once, the moment status

@@ -3,12 +3,14 @@
 namespace App\Http\Controllers\Api;
 
 use App\Concerns\AuthorizesOrganisation;
+use App\Http\Controllers\Controller;
 use App\Http\Resources\ProjectResource;
 use App\Jobs\GenerateBudgetSuggestionsJob;
 use App\Jobs\GenerateRiskSuggestionsJob;
 use App\Models\Activity;
 use App\Models\Project;
 use App\Models\User;
+use App\Support\Currencies;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -19,7 +21,7 @@ use Illuminate\Validation\Rule;
  *
  * Gestion des projets, dashboard, et duplication. Tous les endpoints nécessitent une authentification.
  */
-class ProjectController extends \App\Http\Controllers\Controller
+class ProjectController extends Controller
 {
     use AuthorizesOrganisation;
 
@@ -50,6 +52,22 @@ class ProjectController extends \App\Http\Controllers\Controller
             ->with('programme', 'organisation')
             ->where('org_id', $request->user()->org_id);
 
+        // Plan §2.2 — ?include_archived=true|false|only (défaut false =
+        // comportement actuel inchangé : seuls les projets actifs).
+        // NB : $request->string() renvoie un Stringable, jamais === à une
+        // string brute — d'où le (string) explicite.
+        $includeArchived = (string) $request->string('include_archived', 'false');
+        if ($includeArchived === 'only') {
+            $query->onlyTrashed();
+        } elseif ($includeArchived === 'true') {
+            // Neither branch previously ran for 'true': the query kept the
+            // default SoftDeletes scope (archived excluded) instead of
+            // actually including them — 'true' behaved identically to 'false'.
+            $query->withTrashed();
+        } else {
+            $query->whereNull('projects.deleted_at');
+        }
+
         // Filters
         if ($request->has('status')) {
             $query->where('status', $request->status);
@@ -60,7 +78,7 @@ class ProjectController extends \App\Http\Controllers\Controller
 
         // Search by name
         if ($request->has('search')) {
-            $query->where('name', 'like', '%' . $request->search . '%');
+            $query->where('name', 'like', '%'.$request->search.'%');
         }
 
         $projects = $query->paginate($request->get('per_page', 15));
@@ -99,6 +117,12 @@ class ProjectController extends \App\Http\Controllers\Controller
             'custom_fields' => 'nullable|array',
             'member_ids' => 'nullable|array',
             'member_ids.*' => 'exists:users,id',
+            // Plan §1.5 — bailleur & zone géographique : optionnels à la
+            // création (la création sans eux reste identique).
+            'funder_name' => 'nullable|string|max:255',
+            'geographic_zone' => 'nullable|string|max:255',
+            // Plan §B.7 — omis, le défaut 'XOF' de la migration s'applique.
+            'reference_currency' => ['sometimes', Rule::in(Currencies::CODES)],
         ]);
 
         $memberIds = $validated['member_ids'] ?? [];
@@ -110,7 +134,7 @@ class ProjectController extends \App\Http\Controllers\Controller
             'status' => 'planning',
         ]);
 
-        if (!empty($memberIds)) {
+        if (! empty($memberIds)) {
             $project->members()->sync($memberIds);
         }
 
@@ -178,7 +202,23 @@ class ProjectController extends \App\Http\Controllers\Controller
             'reference_lat_max' => 'nullable|numeric|between:-90,90',
             'reference_lng_min' => 'nullable|numeric|between:-180,180',
             'reference_lng_max' => 'nullable|numeric|between:-180,180',
+            // Plan §1.5 — bailleur & zone géographique (nullable, additif) :
+            // jamais requis, pour ne pas casser la mise à jour de projets qui
+            // ne les renseignent pas.
+            'funder_name' => 'nullable|string|max:255',
+            'geographic_zone' => 'nullable|string|max:255',
+            'reference_currency' => ['sometimes', Rule::in(Currencies::CODES)],
         ]);
+
+        // Plan §2.3 — restriction champ par champ pour le Coordinateur : il
+        // garde la capacité globale d'éditer name/description/status/etc.,
+        // mais budget_total et les dates de cadrage restent la prérogative
+        // du Responsable S&E / super_admin. Les clés sont retirées
+        // silencieusement du payload (pas de rejet brutal d'un formulaire
+        // existant qui les enverrait).
+        if ($request->user()->role === 'coordinator') {
+            unset($validated['budget_total'], $validated['start_date'], $validated['end_date']);
+        }
 
         $project->update($validated);
 
@@ -190,16 +230,54 @@ class ProjectController extends \App\Http\Controllers\Controller
 
     /**
      * Delete (archive) a project
+     *
+     * Plan §2.1 — suppression conditionnelle vs archivage : si le projet
+     * n'a NI activité NI dépense, le delete est définitif (forceDelete —
+     * comportement nouveau, "toléré" par le cahier des charges). Sinon,
+     * comportement actuel inchangé : soft-delete (archivage).
      */
     public function destroy(Project $project): JsonResponse
     {
         $this->authorizeProject($project);
         $this->authorize('delete', $project);
 
-        $project->delete();
+        $hasContent = $project->activities()->exists()
+            || $project->budgetLines()->whereHas('expenses')->exists();
+
+        if ($hasContent) {
+            $project->delete();
+
+            return response()->json([
+                'message' => 'Project archived successfully',
+                'deleted_permanently' => false,
+            ]);
+        }
+
+        $project->forceDelete();
 
         return response()->json([
-            'message' => 'Project archived successfully',
+            'message' => 'Project deleted permanently (no activities or expenses)',
+            'deleted_permanently' => true,
+        ]);
+    }
+
+    /**
+     * POST /api/v1/projects/{project}/restore
+     * Plan §2.1 — restauration d'un projet archivé. Gate par
+     * ProjectPolicy::restore() (super_admin uniquement). Le paramètre est
+     * bindé via `trashedProject` (routes/api.php) pour que le route model
+     * binding retrouve aussi les projets soft-deletés.
+     */
+    public function restore(Project $trashedProject): JsonResponse
+    {
+        $this->authorizeProject($trashedProject);
+        $this->authorize('restore', $trashedProject);
+
+        $trashedProject->restore();
+
+        return response()->json([
+            'message' => 'Project restored successfully',
+            'data' => new ProjectResource($trashedProject),
         ]);
     }
 
@@ -269,7 +347,7 @@ class ProjectController extends \App\Http\Controllers\Controller
 
         $completedActivities = $project->activities()->where('status', 'completed')->count();
         $totalActivities = $project->activities()->count();
-        $onTrackKPIs = $project->kpis()->get()->filter(fn($kpi) => $kpi->isOnTrack())->count();
+        $onTrackKPIs = $project->kpis()->get()->filter(fn ($kpi) => $kpi->isOnTrack())->count();
 
         return response()->json([
             'data' => [
@@ -291,7 +369,7 @@ class ProjectController extends \App\Http\Controllers\Controller
                     'count' => $project->risks()->count(),
                     'critical' => $project->risks()->where('score', '>=', 20)->count(),
                 ],
-            ]
+            ],
         ]);
     }
 

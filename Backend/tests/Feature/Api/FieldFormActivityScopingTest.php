@@ -160,12 +160,72 @@ class FieldFormActivityScopingTest extends TestCase
     }
 
     /**
-     * A form is always tied to one specific activity (its one deliverable)
-     * once created through the normal flow — submitting it directly closes
-     * that activity out, rather than leaving it 'pending'/'in_progress'
-     * until someone remembers to mark it done separately.
+     * Plan §G — a form is always tied to one specific activity (its one
+     * deliverable) once created through the normal flow, but submitting it
+     * no longer closes the activity outright: a clean (fraud-check-passed)
+     * submission moves it to 'awaiting_validation' only. Actual closure
+     * requires the Responsable S&E's explicit approval
+     * (FieldController::validateSubmission(), see the next test).
      */
-    public function test_submitting_a_form_marks_its_linked_activity_completed(): void
+    public function test_submitting_a_form_marks_its_linked_activity_awaiting_validation(): void
+    {
+        $agent = User::factory()->create(['org_id' => $this->org->id, 'role' => 'field_agent']);
+        $activity = Activity::factory()->create(['project_id' => $this->project->id, 'responsible_id' => $agent->id, 'status' => 'in_progress']);
+        $form = FieldForm::factory()->create(['project_id' => $this->project->id, 'activity_id' => $activity->id]);
+
+        Sanctum::actingAs($agent, ['*']);
+        $response = $this->postJson("/api/v1/projects/{$this->project->id}/field/forms/{$form->id}/submit", [
+            'data_json' => json_encode(['note' => 'x']),
+        ])->assertStatus(201);
+
+        $activity->refresh();
+        $this->assertSame('awaiting_validation', $activity->status);
+        $this->assertNotSame(100, $activity->progress);
+
+        // The Responsable S&E's explicit approval is what actually closes it.
+        $submissionId = $response->json('data.id');
+        $coordinator = User::factory()->create(['org_id' => $this->org->id, 'role' => 'coordinator']);
+        Sanctum::actingAs($coordinator, ['*']);
+        $this->postJson("/api/v1/projects/{$this->project->id}/field/submissions/{$submissionId}/validate")
+            ->assertStatus(200);
+
+        $activity->refresh();
+        $this->assertSame('completed', $activity->status);
+        $this->assertSame(100, $activity->progress);
+    }
+
+    /**
+     * Plan §G — a rejection bounces the activity back to work-in-progress
+     * instead of leaving it stuck in 'awaiting_validation' forever.
+     */
+    public function test_rejecting_a_submission_reopens_the_awaiting_activity(): void
+    {
+        $agent = User::factory()->create(['org_id' => $this->org->id, 'role' => 'field_agent']);
+        $activity = Activity::factory()->create(['project_id' => $this->project->id, 'responsible_id' => $agent->id, 'status' => 'in_progress']);
+        $form = FieldForm::factory()->create(['project_id' => $this->project->id, 'activity_id' => $activity->id]);
+
+        Sanctum::actingAs($agent, ['*']);
+        $response = $this->postJson("/api/v1/projects/{$this->project->id}/field/forms/{$form->id}/submit", [
+            'data_json' => json_encode(['note' => 'x']),
+        ])->assertStatus(201);
+
+        $this->assertSame('awaiting_validation', $activity->fresh()->status);
+
+        $submissionId = $response->json('data.id');
+        $coordinator = User::factory()->create(['org_id' => $this->org->id, 'role' => 'coordinator']);
+        Sanctum::actingAs($coordinator, ['*']);
+        $this->postJson("/api/v1/projects/{$this->project->id}/field/submissions/{$submissionId}/reject", ['reason' => 'Photo illisible'])
+            ->assertStatus(200);
+
+        $this->assertSame('in_progress', $activity->fresh()->status);
+    }
+
+    /**
+     * Plan §G — the blunt toggle/complete endpoints can't be used to bypass
+     * an activity sitting in 'awaiting_validation'; only the Responsable
+     * S&E's explicit submission approval may close it.
+     */
+    public function test_toggle_completion_is_rejected_while_awaiting_field_validation(): void
     {
         $agent = User::factory()->create(['org_id' => $this->org->id, 'role' => 'field_agent']);
         $activity = Activity::factory()->create(['project_id' => $this->project->id, 'responsible_id' => $agent->id, 'status' => 'in_progress']);
@@ -176,9 +236,10 @@ class FieldFormActivityScopingTest extends TestCase
             'data_json' => json_encode(['note' => 'x']),
         ])->assertStatus(201);
 
-        $activity->refresh();
-        $this->assertSame('completed', $activity->status);
-        $this->assertSame(100, $activity->progress);
+        $coordinator = User::factory()->create(['org_id' => $this->org->id, 'role' => 'coordinator']);
+        Sanctum::actingAs($coordinator, ['*']);
+        $this->putJson("/api/v1/projects/{$this->project->id}/activities/{$activity->id}/toggle-completion")
+            ->assertStatus(422);
     }
 
     /**
@@ -212,16 +273,17 @@ class FieldFormActivityScopingTest extends TestCase
         $this->assertDatabaseHas('field_submissions', ['id' => $submissionId, 'status' => 'flagged_fraud']);
         $this->assertSame('in_progress', $activity->fresh()->status);
 
-        // Clearing the flag (false positive) is the same outcome as the
-        // anti-fraud check passing cleanly the first time — completes the
-        // activity retroactively.
+        // Plan §G — clearing the flag (false positive) is the same outcome
+        // as the anti-fraud check passing cleanly the first time: only
+        // 'awaiting_validation' now, never a direct completion. The
+        // Responsable S&E still has to explicitly validate it.
         $coordinator = User::factory()->create(['org_id' => $this->org->id, 'role' => 'coordinator']);
         Sanctum::actingAs($coordinator, ['*']);
         $this->postJson("/api/v1/projects/{$this->project->id}/field/submissions/{$submissionId}/clear-flag", [
             'justification' => 'Vérifié sur le terrain, zone de référence mal configurée.',
         ])->assertStatus(200);
 
-        $this->assertSame('completed', $activity->fresh()->status);
+        $this->assertSame('awaiting_validation', $activity->fresh()->status);
     }
 
     public function test_submitting_a_form_never_reactivates_a_cancelled_activity(): void

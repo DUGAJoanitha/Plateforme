@@ -20,12 +20,17 @@ class BudgetLine extends Model
         'spent',
         'alert_threshold',
         'description',
+        // Plan §6.3 — défaut false : blocage du dépassement désactivé, activable à la demande.
+        'enforce_hard_cap',
+        // Plan §B.9 — code comptable libre, nullable.
+        'account_code',
     ];
 
     protected $casts = [
         'allocated' => 'decimal:2',
         'spent' => 'decimal:2',
         'alert_threshold' => 'integer',
+        'enforce_hard_cap' => 'boolean',
     ];
 
     /**
@@ -84,6 +89,38 @@ class BudgetLine extends Model
     }
 
     /**
+     * Plan §B.4 — "Fonds engagés" : montant des dépenses soumises mais pas
+     * encore décaissées. 'pending' EST déjà l'état "engagé" du cahier des
+     * charges (une dépense soumise réserve de fait le montant, même si
+     * `spent` ne bouge qu'à la validation par le comptable — voir
+     * FinanceController::validateExpense()) ; ceci l'expose enfin comme un
+     * chiffre à part, sans migration ni changement de l'enum `status`.
+     */
+    public function getCommitted(): float
+    {
+        // Plan §B.7 — amount_in_reference_currency si connu ; sinon amount
+        // brut UNIQUEMENT si la dépense n'a pas de devise propre (donc déjà
+        // en devise de référence — comprend aussi les lignes créées avant ce
+        // champ, jamais peuplé). Une dépense en devise étrangère sans taux
+        // confirmé reste exclue (NULL, ignoré par SUM) tant que le comptable
+        // ne l'a pas convertie à la validation.
+        return (float) $this->expenses()
+            ->where('status', 'pending')
+            ->selectRaw('SUM(COALESCE(amount_in_reference_currency, CASE WHEN currency IS NULL THEN amount END)) as total')
+            ->value('total');
+    }
+
+    /**
+     * Solde réellement disponible une fois les fonds engagés (pending) pris
+     * en compte — distinct de getBalance() (allocated - spent uniquement),
+     * qui reste inchangé pour tout code qui en dépend déjà.
+     */
+    public function getAvailableAfterCommitments(): float
+    {
+        return $this->getBalance() - $this->getCommitted();
+    }
+
+    /**
      * Check if budget is over
      */
     public function isOverBudget(): bool
@@ -99,7 +136,7 @@ class BudgetLine extends Model
         if ($this->allocated == 0) {
             return 0;
         }
-        
+
         return ($this->spent / $this->allocated) * 100;
     }
 
