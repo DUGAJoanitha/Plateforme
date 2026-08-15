@@ -200,19 +200,24 @@ const onProjectChange = async () => {
   selectedActivityId.value = null
   selectedForm.value = null
   forms.value = []
-  if (!selectedProjectId.value) return
+  const projectId = selectedProjectId.value
+  if (!projectId) return
 
   loadingActivities.value = true
   try {
-    const res = await apiFetch(`/v1/projects/${selectedProjectId.value}/activities`)
+    const res = await apiFetch(`/v1/projects/${projectId}/activities`)
+    // A slow, still in-flight request for a project the user has since
+    // switched away from must not overwrite the newly selected project's
+    // data (see the identical fix/comment in risks.vue/kpis.vue/finance.vue).
+    if (selectedProjectId.value !== projectId) return
     activities.value = res.data || []
   } catch {
-    activities.value = []
+    if (selectedProjectId.value === projectId) activities.value = []
   } finally {
-    loadingActivities.value = false
+    if (selectedProjectId.value === projectId) loadingActivities.value = false
   }
 
-  if (myActivities.value.length) {
+  if (selectedProjectId.value === projectId && myActivities.value.length) {
     selectedActivityId.value = myActivities.value[0].id
     await onActivityChange()
   }
@@ -220,18 +225,21 @@ const onProjectChange = async () => {
 
 const onActivityChange = async () => {
   selectedForm.value = null
-  if (!selectedActivityId.value) {
+  const projectId = selectedProjectId.value
+  const activityId = selectedActivityId.value
+  if (!activityId) {
     forms.value = []
     return
   }
   loadingForms.value = true
   try {
-    const res = await apiFetch(`/v1/projects/${selectedProjectId.value}/field/forms?activity_id=${selectedActivityId.value}`)
+    const res = await apiFetch(`/v1/projects/${projectId}/field/forms?activity_id=${activityId}`)
+    if (selectedProjectId.value !== projectId || selectedActivityId.value !== activityId) return
     forms.value = res.data || []
   } catch {
-    forms.value = []
+    if (selectedProjectId.value === projectId && selectedActivityId.value === activityId) forms.value = []
   } finally {
-    loadingForms.value = false
+    if (selectedProjectId.value === projectId && selectedActivityId.value === activityId) loadingForms.value = false
   }
 }
 

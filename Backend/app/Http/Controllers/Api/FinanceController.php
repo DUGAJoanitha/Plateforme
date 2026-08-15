@@ -577,6 +577,14 @@ class FinanceController extends Controller
         return response()->json([
             'summary' => [
                 'total_budget' => $totalAllocated,
+                // The envelope set at project creation (Project.budget_total)
+                // — distinct from total_budget above, which is only the sum
+                // of budget LINES actually created so far. A project can
+                // have an envelope with zero lines yet (nothing broken down
+                // into categories), so the two numbers legitimately differ;
+                // the frontend shows both instead of only the line total,
+                // which used to make the envelope look like it had vanished.
+                'project_budget_envelope' => (float) $project->budget_total,
                 'total_spent' => $totalSpent,
                 // Plan §B.4 — "Fonds engagés" / "Fonds décaissés" / solde
                 // réellement disponible (allocated - spent - committed).

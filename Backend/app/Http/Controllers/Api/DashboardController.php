@@ -17,6 +17,7 @@ use App\Models\Report;
 use App\Models\Risk;
 use App\Models\User;
 use Illuminate\Http\JsonResponse;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 
 /**
@@ -27,6 +28,16 @@ use Illuminate\Support\Facades\DB;
  */
 class DashboardController extends \App\Http\Controllers\Controller
 {
+    /**
+     * These dashboards are read-heavy, write-light aggregates (counts/sums
+     * over projects, budgets, activities) — a short TTL cuts repeated
+     * recomputation on every visit/tab-switch without noticeably staling
+     * the numbers. Kept short specifically so a just-completed action
+     * (validating an expense, closing an activity) reflects within a minute
+     * rather than needing a manual cache bust.
+     */
+    private const DASHBOARD_CACHE_TTL = 60;
+
     /**
      * Entry point used by the frontend: dispatches to the dashboard matching the
      * caller's own role. There is no user-supplied role/org parameter anywhere in
@@ -53,53 +64,60 @@ class DashboardController extends \App\Http\Controllers\Controller
     {
         $this->guard('super_admin');
 
-        $usersByRole = User::query()
-            ->select('role', DB::raw('count(*) as count'))
-            ->groupBy('role')
-            ->pluck('count', 'role');
+        // Not per-user (no notifications or other personal data in this
+        // payload) — a single org-wide/global cache entry is safe to share
+        // across every super_admin.
+        $data = Cache::remember('dashboard:super_admin', self::DASHBOARD_CACHE_TTL, function () {
+            $usersByRole = User::query()
+                ->select('role', DB::raw('count(*) as count'))
+                ->groupBy('role')
+                ->pluck('count', 'role');
 
-        $projectsByStatus = $this->applyArchivedFilter(Project::query())
-            ->select('status', DB::raw('count(*) as count'))
-            ->groupBy('status')
-            ->pluck('count', 'status');
+            $projectsByStatus = $this->applyArchivedFilter(Project::query())
+                ->select('status', DB::raw('count(*) as count'))
+                ->groupBy('status')
+                ->pluck('count', 'status');
 
-        return response()->json(['data' => [
-            'users' => [
-                'total' => User::count(),
-                'active_total' => User::where('is_active', true)->count(),
-                'by_role' => $usersByRole,
-            ],
-            'projects' => [
-                'total' => $this->applyArchivedFilter(Project::query())->count(),
-                'active_total' => $this->applyArchivedFilter(Project::query())->where('status', 'active')->count(),
-                'by_status' => $projectsByStatus,
-            ],
-            'system_alerts' => [
-                'failed_jobs' => DB::table('failed_jobs')->count(),
-                'pending_jobs' => DB::table('jobs')->count(),
-                'ai_enabled' => (bool) config('services.ai.enabled', env('FEATURE_AI_ENABLED', false)),
-            ],
-            'recent_audit_logs' => AuditLog::with('user:id,name,email,role')
-                ->latest()
-                ->limit(10)
-                ->get(['id', 'user_id', 'action', 'ip_address', 'created_at']),
-            'usage_stats' => [
-                'field_submissions_total' => FieldSubmission::count(),
-                // Taux d'utilisation de la plateforme : utilisateurs actifs
-                // (dernière connexion réussie sous 7/30 jours) + connexions du
-                // jour par rôle, via le journal audit_logs déjà en place.
-                'active_users_7d' => User::where('last_login_at', '>=', now()->subDays(7))->count(),
-                'active_users_30d' => User::where('last_login_at', '>=', now()->subDays(30))->count(),
-                'logins_today_by_role' => AuditLog::where('action', 'login')
-                    ->where('audit_logs.created_at', '>=', now()->startOfDay())
-                    ->join('users', 'users.id', '=', 'audit_logs.user_id')
-                    ->select('users.role', DB::raw('count(*) as count'))
-                    ->groupBy('users.role')
-                    ->pluck('count', 'role'),
-            ],
-            'data_quality' => $this->dataQualityStats(),
-            'report_generation' => $this->reportGenerationStats(),
-        ]]);
+            return [
+                'users' => [
+                    'total' => User::count(),
+                    'active_total' => User::where('is_active', true)->count(),
+                    'by_role' => $usersByRole,
+                ],
+                'projects' => [
+                    'total' => $this->applyArchivedFilter(Project::query())->count(),
+                    'active_total' => $this->applyArchivedFilter(Project::query())->where('status', 'active')->count(),
+                    'by_status' => $projectsByStatus,
+                ],
+                'system_alerts' => [
+                    'failed_jobs' => DB::table('failed_jobs')->count(),
+                    'pending_jobs' => DB::table('jobs')->count(),
+                    'ai_enabled' => (bool) config('services.ai.enabled', env('FEATURE_AI_ENABLED', false)),
+                ],
+                'recent_audit_logs' => AuditLog::with('user:id,name,email,role')
+                    ->latest()
+                    ->limit(10)
+                    ->get(['id', 'user_id', 'action', 'ip_address', 'created_at']),
+                'usage_stats' => [
+                    'field_submissions_total' => FieldSubmission::count(),
+                    // Taux d'utilisation de la plateforme : utilisateurs actifs
+                    // (dernière connexion réussie sous 7/30 jours) + connexions du
+                    // jour par rôle, via le journal audit_logs déjà en place.
+                    'active_users_7d' => User::where('last_login_at', '>=', now()->subDays(7))->count(),
+                    'active_users_30d' => User::where('last_login_at', '>=', now()->subDays(30))->count(),
+                    'logins_today_by_role' => AuditLog::where('action', 'login')
+                        ->where('audit_logs.created_at', '>=', now()->startOfDay())
+                        ->join('users', 'users.id', '=', 'audit_logs.user_id')
+                        ->select('users.role', DB::raw('count(*) as count'))
+                        ->groupBy('users.role')
+                        ->pluck('count', 'role'),
+                ],
+                'data_quality' => $this->dataQualityStats(),
+                'report_generation' => $this->reportGenerationStats(),
+            ];
+        });
+
+        return response()->json(['data' => $data]);
     }
 
     /**
@@ -155,64 +173,79 @@ class DashboardController extends \App\Http\Controllers\Controller
         $this->guard('coordinator');
         $user = auth()->user();
 
-        $projects = $this->applyArchivedFilter(Project::where('org_id', $user->org_id))->get();
-        $projectIds = $projects->pluck('id');
+        // Keyed per-user (not per-org) because this payload embeds the
+        // caller's own notifications — an org-wide cache key would leak one
+        // coordinator's notifications to every other coordinator in the org.
+        $data = Cache::remember("dashboard:coordinator:user:{$user->id}", self::DASHBOARD_CACHE_TTL, function () use ($user) {
+            $projects = $this->applyArchivedFilter(Project::where('org_id', $user->org_id))->get();
+            $projectIds = $projects->pluck('id');
 
-        $projectsSummary = $projects->map(function (Project $project) {
-            $total = $project->activities()->count();
-            $completed = $project->activities()->where('status', 'completed')->count();
+            // Single grouped aggregate instead of 2 count() queries per project.
+            $activityCountsByProject = Activity::whereIn('project_id', $projectIds)
+                ->select('project_id', DB::raw('count(*) as total'), DB::raw("sum(case when status = 'completed' then 1 else 0 end) as completed"))
+                ->groupBy('project_id')
+                ->get()
+                ->keyBy('project_id');
+
+            $projectsSummary = $projects->map(function (Project $project) use ($activityCountsByProject) {
+                $counts = $activityCountsByProject->get($project->id);
+                $total = (int) ($counts->total ?? 0);
+                $completed = (int) ($counts->completed ?? 0);
+
+                return [
+                    'id' => $project->id,
+                    'name' => $project->name,
+                    'status' => $project->status,
+                    'progress' => $total > 0 ? round(($completed / $total) * 100) : 0,
+                ];
+            })->values();
+
+            $activities = Activity::whereIn('project_id', $projectIds)
+                ->whereNotIn('status', ['completed', 'cancelled'])
+                ->get();
+
+            $dueSoon = $activities->filter(fn ($a) => $a->end_date && $a->end_date->between(now(), now()->addDays(7)));
+            $overdue = $activities->filter(fn ($a) => $a->isDelayed());
+            $blocked = $activities->filter(fn ($a) => $a->isBlocked());
+
+            $budgetAllocated = BudgetLine::whereIn('project_id', $projectIds)->sum('allocated');
+            $budgetSpent = BudgetLine::whereIn('project_id', $projectIds)->sum('spent');
+
+            // Excludes the two automatic aggregate KPIs ('financial'/'activity')
+            // — already surfaced via the dedicated 'budget' block above, not a
+            // project-level indicator someone defined and should review here.
+            $topCriticalKpis = KPI::whereIn('project_id', $projectIds)
+                ->where('type', 'project')
+                ->get()
+                ->sortBy(fn ($kpi) => $kpi->calculatePerformance())
+                ->take(3)
+                ->values()
+                ->map(fn ($kpi) => [
+                    'id' => $kpi->id,
+                    'name' => $kpi->name,
+                    'project_id' => $kpi->project_id,
+                    'performance' => round($kpi->calculatePerformance(), 1),
+                ]);
 
             return [
-                'id' => $project->id,
-                'name' => $project->name,
-                'status' => $project->status,
-                'progress' => $total > 0 ? round(($completed / $total) * 100) : 0,
+                'projects' => $projectsSummary,
+                'activities' => [
+                    'due_soon' => $dueSoon->count(),
+                    'overdue' => $overdue->count(),
+                    'blocked' => $blocked->map(fn ($a) => ['id' => $a->id, 'name' => $a->name, 'project_id' => $a->project_id])->values(),
+                ],
+                'budget' => [
+                    'allocated' => $budgetAllocated,
+                    'spent' => $budgetSpent,
+                    'over_budget' => $budgetSpent > $budgetAllocated,
+                ],
+                'critical_kpis' => $topCriticalKpis,
+                'notifications' => Notification::where('user_id', $user->id)->latest()->limit(5)->get(),
+                'ai_insights' => $this->aiInsightsFor($projectIds),
             ];
-        })->values();
+        });
 
-        $activities = Activity::whereIn('project_id', $projectIds)
-            ->whereNotIn('status', ['completed', 'cancelled'])
-            ->get();
-
-        $dueSoon = $activities->filter(fn ($a) => $a->end_date && $a->end_date->between(now(), now()->addDays(7)));
-        $overdue = $activities->filter(fn ($a) => $a->isDelayed());
-        $blocked = $activities->filter(fn ($a) => $a->isBlocked());
-
-        $budgetAllocated = BudgetLine::whereIn('project_id', $projectIds)->sum('allocated');
-        $budgetSpent = BudgetLine::whereIn('project_id', $projectIds)->sum('spent');
-
-        // Excludes the two automatic aggregate KPIs ('financial'/'activity')
-        // — already surfaced via the dedicated 'budget' block above, not a
-        // project-level indicator someone defined and should review here.
-        $topCriticalKpis = KPI::whereIn('project_id', $projectIds)
-            ->where('type', 'project')
-            ->get()
-            ->sortBy(fn ($kpi) => $kpi->calculatePerformance())
-            ->take(3)
-            ->values()
-            ->map(fn ($kpi) => [
-                'id' => $kpi->id,
-                'name' => $kpi->name,
-                'project_id' => $kpi->project_id,
-                'performance' => round($kpi->calculatePerformance(), 1),
-            ]);
-
-        return response()->json(['data' => [
-            'projects' => $projectsSummary,
-            'activities' => [
-                'due_soon' => $dueSoon->count(),
-                'overdue' => $overdue->count(),
-                'blocked' => $blocked->map(fn ($a) => ['id' => $a->id, 'name' => $a->name, 'project_id' => $a->project_id])->values(),
-            ],
-            'budget' => [
-                'allocated' => $budgetAllocated,
-                'spent' => $budgetSpent,
-                'over_budget' => $budgetSpent > $budgetAllocated,
-            ],
-            'critical_kpis' => $topCriticalKpis,
-            'notifications' => Notification::where('user_id', $user->id)->latest()->limit(5)->get(),
-            'ai_insights' => $this->aiInsightsFor($projectIds),
-        ]]);
+        return response()->json(['data' => $data]);
     }
 
     /**
@@ -224,70 +257,76 @@ class DashboardController extends \App\Http\Controllers\Controller
         $this->guard('se_manager');
         $user = auth()->user();
 
-        // Excludes the two automatic aggregate KPIs ('financial'/'activity')
-        // from this KPI-focused view — this dashboard is specifically about
-        // the indicators someone defined, not budget/activity data that
-        // already has its own dedicated dashboards.
-        $projects = $this->applyArchivedFilter(Project::where('org_id', $user->org_id))
-            ->with(['kpis' => fn ($q) => $q->where('type', 'project')])
-            ->get();
+        // No per-user data in this payload (no notifications) — safe to
+        // share one cache entry across every se_manager in the org.
+        $data = Cache::remember("dashboard:se_manager:org:{$user->org_id}", self::DASHBOARD_CACHE_TTL, function () use ($user) {
+            // Excludes the two automatic aggregate KPIs ('financial'/'activity')
+            // from this KPI-focused view — this dashboard is specifically about
+            // the indicators someone defined, not budget/activity data that
+            // already has its own dedicated dashboards.
+            $projects = $this->applyArchivedFilter(Project::where('org_id', $user->org_id))
+                ->with(['kpis' => fn ($q) => $q->where('type', 'project')])
+                ->get();
 
-        $kpiComparison = $projects->map(fn ($project) => [
-            'project_id' => $project->id,
-            'project_name' => $project->name,
-            'kpis' => $project->kpis->map(fn ($kpi) => [
-                'id' => $kpi->id,
-                'name' => $kpi->name,
-                'performance' => round($kpi->calculatePerformance(), 1),
-            ]),
-            'avg_performance' => $project->kpis->count()
-                ? round($project->kpis->avg(fn ($kpi) => $kpi->calculatePerformance()), 1)
-                : null,
-        ]);
+            $kpiComparison = $projects->map(fn ($project) => [
+                'project_id' => $project->id,
+                'project_name' => $project->name,
+                'kpis' => $project->kpis->map(fn ($kpi) => [
+                    'id' => $kpi->id,
+                    'name' => $kpi->name,
+                    'performance' => round($kpi->calculatePerformance(), 1),
+                ]),
+                'avg_performance' => $project->kpis->count()
+                    ? round($project->kpis->avg(fn ($kpi) => $kpi->calculatePerformance()), 1)
+                    : null,
+            ]);
 
-        $allKpis = $projects->flatMap->kpis;
-        $globalRealisationRate = $allKpis->count()
-            ? round($allKpis->avg(fn ($kpi) => $kpi->calculatePerformance()), 1)
-            : 0;
+            $allKpis = $projects->flatMap->kpis;
+            $globalRealisationRate = $allKpis->count()
+                ? round($allKpis->avg(fn ($kpi) => $kpi->calculatePerformance()), 1)
+                : 0;
 
-        $projectIds = $projects->pluck('id');
+            $projectIds = $projects->pluck('id');
 
-        $geoCoverage = FieldSubmission::whereIn('activity_id', Activity::whereIn('project_id', $projectIds)->pluck('id'))
-            ->whereNotNull('gps_lat')
-            ->whereNotNull('gps_lng')
-            ->get(['gps_lat', 'gps_lng', 'activity_id'])
-            ->map(fn ($s) => ['lat' => $s->gps_lat, 'lng' => $s->gps_lng]);
+            $geoCoverage = FieldSubmission::whereIn('activity_id', Activity::whereIn('project_id', $projectIds)->pluck('id'))
+                ->whereNotNull('gps_lat')
+                ->whereNotNull('gps_lng')
+                ->get(['gps_lat', 'gps_lng', 'activity_id'])
+                ->map(fn ($s) => ['lat' => $s->gps_lat, 'lng' => $s->gps_lng]);
 
-        $dataQualityAlerts = FieldSubmission::whereIn('activity_id', Activity::whereIn('project_id', $projectIds)->pluck('id'))
-            ->where('status', 'flagged_fraud')
-            ->with(['fraudCheckResults' => fn ($q) => $q->where('result', 'flagged')])
-            ->latest()
-            ->limit(10)
-            ->get(['id', 'activity_id', 'created_at']);
+            $dataQualityAlerts = FieldSubmission::whereIn('activity_id', Activity::whereIn('project_id', $projectIds)->pluck('id'))
+                ->where('status', 'flagged_fraud')
+                ->with(['fraudCheckResults' => fn ($q) => $q->where('result', 'flagged')])
+                ->latest()
+                ->limit(10)
+                ->get(['id', 'activity_id', 'created_at']);
 
-        $ranking = $kpiComparison->sortByDesc('avg_performance')->values();
-        $riskLevels = $this->projectsByRiskLevel($projectIds);
+            $ranking = $kpiComparison->sortByDesc('avg_performance')->values();
+            $riskLevels = $this->projectsByRiskLevel($projectIds);
 
-        return response()->json(['data' => [
-            'kpi_comparison' => $kpiComparison->values(),
-            'global_realisation_rate' => $globalRealisationRate,
-            'geo_coverage' => $geoCoverage,
-            'data_quality_alerts' => $dataQualityAlerts,
-            'project_ranking' => $ranking,
-            'ai_insights' => $this->aiInsightsFor($projectIds),
-            'realisation_rate_trend' => $this->realisationRateTrend($allKpis),
-            'projects_by_risk_level' => $riskLevels,
-            'activities_trend' => $this->activitiesTrend($projectIds),
-            // "Taux de projets à risque" (KPI Activités & Délais) — dérivé
-            // de projects_by_risk_level ci-dessus plutôt que recalculé sur
-            // une autre échelle, pour éviter une 4e notion parallèle de
-            // "risque" (déjà 3 dans ce code : Risk::getRiskLevel() ici,
-            // AIService::getRiskLevel() sur risk_score, et l'ancien calcul
-            // moyen de ProjectController::riskScore()).
-            'at_risk_projects_rate' => $projectIds->count()
-                ? round((($riskLevels['HIGH'] + $riskLevels['CRITICAL']) / $projectIds->count()) * 100, 1)
-                : 0,
-        ]]);
+            return [
+                'kpi_comparison' => $kpiComparison->values(),
+                'global_realisation_rate' => $globalRealisationRate,
+                'geo_coverage' => $geoCoverage,
+                'data_quality_alerts' => $dataQualityAlerts,
+                'project_ranking' => $ranking,
+                'ai_insights' => $this->aiInsightsFor($projectIds),
+                'realisation_rate_trend' => $this->realisationRateTrend($allKpis),
+                'projects_by_risk_level' => $riskLevels,
+                'activities_trend' => $this->activitiesTrend($projectIds),
+                // "Taux de projets à risque" (KPI Activités & Délais) — dérivé
+                // de projects_by_risk_level ci-dessus plutôt que recalculé sur
+                // une autre échelle, pour éviter une 4e notion parallèle de
+                // "risque" (déjà 3 dans ce code : Risk::getRiskLevel() ici,
+                // AIService::getRiskLevel() sur risk_score, et l'ancien calcul
+                // moyen de ProjectController::riskScore()).
+                'at_risk_projects_rate' => $projectIds->count()
+                    ? round((($riskLevels['HIGH'] + $riskLevels['CRITICAL']) / $projectIds->count()) * 100, 1)
+                    : 0,
+            ];
+        });
+
+        return response()->json(['data' => $data]);
     }
 
     /**
@@ -567,27 +606,33 @@ class DashboardController extends \App\Http\Controllers\Controller
             ->get(['id', 'budget_line_id', 'amount', 'description', 'requires_coordinator_notification', 'created_at']);
 
         $budgets = BudgetLine::whereIn('project_id', $projectIds)->get();
+        // Fetched once and reused below by both budgetOverview (for names)
+        // and forecasts (for dates) — avoids a Project::find() per project
+        // and a second budgetLines()->sum() round trip per project.
+        $projectsById = Project::whereIn('id', $projectIds)->get()->keyBy('id');
 
-        $budgetOverview = $budgets->groupBy('project_id')->map(function ($lines, $projectId) {
-            $project = Project::find($projectId);
-            $allocated = $lines->sum('allocated');
-            $spent = $lines->sum('spent');
+        $budgetTotalsByProject = $budgets->groupBy('project_id')->map(fn ($lines) => [
+            'allocated' => $lines->sum('allocated'),
+            'spent' => $lines->sum('spent'),
+        ]);
 
+        $budgetOverview = $budgetTotalsByProject->map(function ($totals, $projectId) use ($projectsById) {
             return [
                 'project_id' => $projectId,
-                'project_name' => $project?->name,
-                'allocated' => $allocated,
-                'spent' => $spent,
-                'remaining' => $allocated - $spent,
+                'project_name' => $projectsById->get($projectId)?->name,
+                'allocated' => $totals['allocated'],
+                'spent' => $totals['spent'],
+                'remaining' => $totals['allocated'] - $totals['spent'],
             ];
         })->values();
 
         $overBudgetProjects = $budgetOverview->filter(fn ($p) => $p['spent'] > $p['allocated'])->values();
 
         // Simple linear forecast: projected total spend at project end date based on current burn rate.
-        $forecasts = Project::whereIn('id', $projectIds)->get()->map(function ($project) {
-            $allocated = $project->budgetLines()->sum('allocated');
-            $spent = $project->budgetLines()->sum('spent');
+        $forecasts = $projectsById->map(function ($project) use ($budgetTotalsByProject) {
+            $totals = $budgetTotalsByProject->get($project->id, ['allocated' => 0, 'spent' => 0]);
+            $allocated = $totals['allocated'];
+            $spent = $totals['spent'];
             $totalDays = max(1, (int) $project->start_date->diffInDays($project->end_date));
             $elapsedDays = min($totalDays, max(1, (int) $project->start_date->diffInDays(now()->greaterThan($project->start_date) ? now() : $project->start_date)));
             $projected = ($spent / $elapsedDays) * $totalDays;
@@ -599,7 +644,7 @@ class DashboardController extends \App\Http\Controllers\Controller
                 'projected_total_spend' => round($projected, 2),
                 'over_forecast' => $projected > $allocated,
             ];
-        });
+        })->values();
 
         $recentValidations = Expense::whereIn('budget_line_id', $budgetLineIds)
             ->whereIn('status', ['validated', 'rejected'])
@@ -680,6 +725,15 @@ class DashboardController extends \App\Http\Controllers\Controller
         $this->guard('partner');
         $user = auth()->user();
 
+        // Keyed per-user: which projects a partner funds (whereHas members
+        // below) is itself per-user, so this can't be shared org-wide.
+        $data = Cache::remember("dashboard:donor:user:{$user->id}", self::DASHBOARD_CACHE_TTL, fn () => $this->buildDonorDashboard($user));
+
+        return response()->json(['data' => $data]);
+    }
+
+    private function buildDonorDashboard(User $user): array
+    {
         // Excludes the two automatic aggregate KPIs ('financial'/'activity')
         // — budget_consumption_rate/progress below already cover that
         // ground from real Finance/activity data directly.
@@ -693,18 +747,56 @@ class DashboardController extends \App\Http\Controllers\Controller
             ->whereHas('members', fn ($q) => $q->where('users.id', $user->id))
             ->with(['kpis' => fn ($q) => $q->where('type', 'project')])
             ->get();
+        $projectIds = $projects->pluck('id');
 
-        $projectsOverview = $projects->map(function (Project $project) {
-            $total = $project->activities()->count();
-            $completed = $project->activities()->where('status', 'completed')->count();
+        // The 4 blocks below replace ~8 queries-per-project (activities x2,
+        // budgetLines x2, a nested field-submissions lookup, risks x2) with
+        // 4 grouped aggregate queries total, regardless of project count.
+        $activityCountsByProject = Activity::whereIn('project_id', $projectIds)
+            ->select('project_id', DB::raw('count(*) as total'), DB::raw("sum(case when status = 'completed' then 1 else 0 end) as completed"))
+            ->groupBy('project_id')
+            ->get()
+            ->keyBy('project_id');
+
+        $budgetTotalsByProject = BudgetLine::whereIn('project_id', $projectIds)
+            ->select('project_id', DB::raw('sum(allocated) as allocated'), DB::raw('sum(spent) as spent'))
+            ->groupBy('project_id')
+            ->get()
+            ->keyBy('project_id');
+
+        $submissionCountsByProject = FieldSubmission::join('activities', 'activities.id', '=', 'field_submissions.activity_id')
+            ->whereIn('activities.project_id', $projectIds)
+            ->select('activities.project_id', DB::raw('count(*) as count'))
+            ->groupBy('activities.project_id')
+            ->pluck('count', 'project_id');
+
+        $riskCountsByProject = Risk::whereIn('project_id', $projectIds)
+            ->where('status', '!=', 'closed')
+            ->selectRaw('project_id, count(*) as active_count, sum(case when score >= ? then 1 else 0 end) as critical_count', [Risk::HIGH_THRESHOLD])
+            ->groupBy('project_id')
+            ->get()
+            ->keyBy('project_id');
+
+        $projectsOverview = $projects->map(function (Project $project) use (
+            $activityCountsByProject,
+            $budgetTotalsByProject,
+            $submissionCountsByProject,
+            $riskCountsByProject
+        ) {
+            $activityCounts = $activityCountsByProject->get($project->id);
+            $total = (int) ($activityCounts->total ?? 0);
+            $completed = (int) ($activityCounts->completed ?? 0);
             $progress = $total > 0 ? round(($completed / $total) * 100) : 0;
 
-            $allocated = (float) $project->budgetLines()->sum('allocated');
-            $spent = (float) $project->budgetLines()->sum('spent');
+            $budgetTotals = $budgetTotalsByProject->get($project->id);
+            $allocated = (float) ($budgetTotals->allocated ?? 0);
+            $spent = (float) ($budgetTotals->spent ?? 0);
 
             $kpiAchievement = $project->kpis->count()
                 ? round($project->kpis->avg(fn ($kpi) => min(100, $kpi->calculatePerformance())), 1)
                 : null;
+
+            $riskCounts = $riskCountsByProject->get($project->id);
 
             return [
                 'id' => $project->id,
@@ -714,33 +806,27 @@ class DashboardController extends \App\Http\Controllers\Controller
                 'budget_consumption_rate' => $allocated > 0 ? round(($spent / $allocated) * 100, 1) : 0,
                 'kpi_achievement_rate' => $kpiAchievement,
                 // Aggregate count only — never raw GPS coordinates or photos for this role.
-                'field_data_points_collected' => FieldSubmission::whereIn(
-                    'activity_id',
-                    Activity::where('project_id', $project->id)->pluck('id')
-                )->count(),
+                'field_data_points_collected' => (int) ($submissionCountsByProject->get($project->id) ?? 0),
                 // Aggregate only (Priority 4 of the Risk module correction) —
                 // distinct from risk_score (the AIService composite 0-100
                 // score below): this is a plain count of declared risks,
                 // never individual title/description/mitigation.
                 'risks_summary' => [
-                    'active_risks_count' => $project->risks()->where('status', '!=', 'closed')->count(),
-                    'critical_or_high_count' => $project->risks()
-                        ->where('status', '!=', 'closed')
-                        ->where('score', '>=', Risk::HIGH_THRESHOLD)
-                        ->count(),
+                    'active_risks_count' => (int) ($riskCounts->active_count ?? 0),
+                    'critical_or_high_count' => (int) ($riskCounts->critical_count ?? 0),
                 ],
                 'narrative' => $this->donorNarrative($project, $progress, $kpiAchievement),
             ];
         });
 
-        return response()->json(['data' => [
+        return [
             'projects' => $projectsOverview,
             'reports' => Report::whereIn('project_id', $projects->pluck('id'))
                 ->where('status', 'generated')
                 ->latest()
                 ->limit(10)
                 ->get(['id', 'project_id', 'title', 'type', 'created_at']),
-        ]]);
+        ];
     }
 
     /**

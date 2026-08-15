@@ -1,6 +1,8 @@
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
+import 'package:flutter_map/flutter_map.dart';
+import 'package:latlong2/latlong.dart';
 
 import '../services/api_client.dart';
 import '../services/field_service.dart';
@@ -41,6 +43,13 @@ class _SubmissionDetailSheetState extends State<SubmissionDetailSheet> {
   bool _loading = true;
   bool _acting = false;
   String? _error;
+  // Several OSM raster tiles failing in a row (network unreachable, tile
+  // server rejecting the request) is a much stronger signal than a single
+  // bad tile — fall back to a plain "unavailable" panel instead of leaving
+  // the map stuck half-blank with only the marker/attribution floating on
+  // empty gray.
+  int _tileErrors = 0;
+  bool _mapUnavailable = false;
 
   @override
   void initState() {
@@ -146,16 +155,31 @@ class _SubmissionDetailSheetState extends State<SubmissionDetailSheet> {
     }
   }
 
+  double? _asDouble(dynamic value) {
+    if (value == null) return null;
+    if (value is double) return value;
+    if (value is num) return value.toDouble();
+    return double.tryParse(value.toString());
+  }
+
   @override
   Widget build(BuildContext context) {
     final sub = _submission;
     final photoUrls = ((sub?['photo_urls'] as List?) ?? []).cast<String>();
     final signatureUrl = sub?['signature_display_url'] as String?;
     final signatureVerified = sub?['signature_verified'] as bool?;
-    final gpsLat = sub?['gps_lat'];
-    final gpsLng = sub?['gps_lng'];
+    final gpsLat = _asDouble(sub?['gps_lat']);
+    final gpsLng = _asDouble(sub?['gps_lng']);
     final status = sub?['status'] as String?;
-    final statusMeta = _statusMeta[status] ?? (status ?? '', AppColors.textSecondary);
+    var statusMeta = _statusMeta[status] ?? (status ?? '', AppColors.textSecondary);
+    // Shared between the agent's own "what I submitted" view (canReview:
+    // false) and the manager's review queue (canReview: true) — 'pending'
+    // means opposite things to each: to the manager it's genuinely awaiting
+    // their action ("En attente"); to the agent who already sent it, it
+    // reads as "Soumis" (submitted), not stuck waiting.
+    if (status == 'pending' && !widget.canReview) {
+      statusMeta = ('Soumis', statusMeta.$2);
+    }
 
     return DraggableScrollableSheet(
       initialChildSize: 0.85,
@@ -270,20 +294,52 @@ class _SubmissionDetailSheetState extends State<SubmissionDetailSheet> {
                       if (gpsLat != null && gpsLng != null) ...[
                         ClipRRect(
                           borderRadius: BorderRadius.circular(12),
-                          child: Image.network(
-                            'https://staticmap.openstreetmap.de/staticmap.php?center=$gpsLat,$gpsLng&zoom=15&size=500x220&markers=$gpsLat,$gpsLng,red-pushpin',
+                          child: SizedBox(
                             height: 160,
                             width: double.infinity,
-                            fit: BoxFit.cover,
-                            errorBuilder: (context, error, stackTrace) => Container(
-                              height: 80,
-                              alignment: Alignment.center,
-                              decoration: BoxDecoration(color: AppColors.background, borderRadius: BorderRadius.circular(12), border: Border.all(color: AppColors.outline)),
-                              child: const Text('Carte indisponible', style: TextStyle(color: AppColors.textSecondary, fontSize: 12)),
-                            ),
-                            loadingBuilder: (context, child, progress) => progress == null
-                                ? child
-                                : const SizedBox(height: 160, child: Center(child: CircularProgressIndicator(color: AppColors.brandTeal))),
+                            child: _mapUnavailable
+                                ? Container(
+                                    alignment: Alignment.center,
+                                    decoration: BoxDecoration(color: AppColors.background, border: Border.all(color: AppColors.outline)),
+                                    child: const Text('Carte indisponible', style: TextStyle(color: AppColors.textSecondary, fontSize: 12)),
+                                  )
+                                : IgnorePointer(
+                                    // Read-only preview inside a ListView — real pan/zoom gestures
+                                    // here would fight the sheet's own scroll.
+                                    child: FlutterMap(
+                                      options: MapOptions(
+                                        initialCenter: LatLng(gpsLat, gpsLng),
+                                        initialZoom: 15,
+                                        interactionOptions: const InteractionOptions(flags: InteractiveFlag.none),
+                                      ),
+                                      children: [
+                                        TileLayer(
+                                          urlTemplate: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
+                                          userAgentPackageName: 'com.nexova.mobile',
+                                          errorTileCallback: (tile, error, stackTrace) {
+                                            _tileErrors++;
+                                            // 3+ failed tiles in the same view means the server/network
+                                            // is unreachable, not a one-off bad tile — stop rendering the
+                                            // half-blank grid and show a clear fallback instead.
+                                            if (_tileErrors >= 3 && mounted) setState(() => _mapUnavailable = true);
+                                          },
+                                        ),
+                                        MarkerLayer(
+                                          markers: [
+                                            Marker(
+                                              point: LatLng(gpsLat, gpsLng),
+                                              width: 36,
+                                              height: 36,
+                                              child: const Icon(Icons.location_on, color: AppColors.error, size: 36),
+                                            ),
+                                          ],
+                                        ),
+                                        const RichAttributionWidget(
+                                          attributions: [TextSourceAttribution('© OpenStreetMap contributors')],
+                                        ),
+                                      ],
+                                    ),
+                                  ),
                           ),
                         ),
                         const SizedBox(height: 6),

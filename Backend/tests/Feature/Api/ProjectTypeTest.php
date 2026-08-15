@@ -49,7 +49,7 @@ class ProjectTypeTest extends TestCase
             'name' => 'Distribution alimentaire',
             'budget_total' => 20000,
             'start_date' => '2026-01-01',
-            'end_date' => '2026-06-01',
+            'end_date' => now()->addYear()->toDateString(),
             'project_type' => 'intervention_terrain',
             'custom_fields' => ['zone_intervention' => 'Région de Kara', 'target_beneficiaries' => 500],
         ]);

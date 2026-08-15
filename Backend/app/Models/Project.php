@@ -72,6 +72,25 @@ class Project extends Model
                 ->whereNull('budget_line_id')
                 ->get()
                 ->each(fn (KPI $kpi) => $kpi->syncFromBudget());
+
+            // The envelope set here must actually show up as spendable money
+            // in Finance, not just as this KPI's target — a coordinator who
+            // enters 12M FCFA at project creation and then sees 0 FCFA on
+            // the Finance page (nothing to allocate expenses against yet)
+            // reasonably reads that as the number having gone nowhere.
+            // Seeding one catch-all line lets it be used immediately; it's
+            // an ordinary BudgetLine afterward — rename it, or split it into
+            // finer categories via the existing reallocation flow. Only
+            // fires while the project genuinely has no line yet: once the
+            // coordinator has started managing lines (even just this one),
+            // further edits to budget_total must never silently rewrite
+            // what they've since built on top of it.
+            if ($project->budgetLines()->count() === 0) {
+                $project->budgetLines()->create([
+                    'category' => 'Budget général',
+                    'allocated' => $project->budget_total,
+                ]);
+            }
         });
     }
 

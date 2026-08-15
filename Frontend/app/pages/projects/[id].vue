@@ -17,7 +17,7 @@
             <span v-if="project.archived_at" class="badge badge-neutral text-xs">Archivé</span>
             <span v-else class="badge text-xs" :class="projectStatusBadge(project.status)">{{ projectStatusLabel(project.status) }}</span>
             <span v-if="project.project_type" class="badge badge-brand text-xs">{{ project.project_type_label }}</span>
-            <button v-if="isManager" class="text-xs font-semibold hover:underline" style="color:#16215a" @click="typeSelectorOpen = !typeSelectorOpen">
+            <button v-if="isManager" class="text-xs font-semibold hover:underline" style="color:#16215a" @click="toggleTypeSelector">
               {{ project.project_type ? 'Changer le type' : 'Définir un type de projet' }}
             </button>
           </div>
@@ -218,7 +218,7 @@
               <input v-model="goalForm.title" class="input-field" placeholder="ex: Réduire la malnutrition infantile de 20%" />
             </div>
             <div class="md:col-span-2">
-              <label class="block text-xs font-semibold text-on-surface mb-1.5">Description</label>
+              <label class="block text-xs font-semibold text-on-surface mb-1.5">Description (optionnel)</label>
               <!-- Plan §3.6 — éditeur de texte enrichi (remplace le textarea). -->
               <RichTextEditor v-model="goalForm.description" />
             </div>
@@ -401,6 +401,12 @@
                 class="px-3 py-1.5 text-xs font-semibold"
                 :style="viewMode === 'liste' ? 'background:#16215a;color:#fff' : 'background:transparent;color:#16215a'"
                 @click="viewMode = 'liste'"
+              >Cartes</button>
+              <button
+                type="button"
+                class="px-3 py-1.5 text-xs font-semibold"
+                :style="viewMode === 'tableau' ? 'background:#16215a;color:#fff' : 'background:transparent;color:#16215a'"
+                @click="viewMode = 'tableau'"
               >Liste</button>
               <button
                 type="button"
@@ -458,7 +464,7 @@
               <input v-model="activityForm.name" class="input-field" placeholder="Nom de l'activité" />
             </div>
             <div v-if="editingActivityId" class="md:col-span-2">
-              <label class="block text-xs font-semibold text-on-surface mb-1.5">Description</label>
+              <label class="block text-xs font-semibold text-on-surface mb-1.5">Description (optionnel)</label>
               <!-- Plan §3.6 — éditeur de texte enrichi (remplace le textarea). -->
               <RichTextEditor v-model="activityForm.description" />
             </div>
@@ -547,6 +553,46 @@
         <div v-if="loadingGoals" class="text-sm" style="color:#8a9099">Chargement...</div>
         <div v-else-if="!filteredActivities.length" class="text-sm" style="color:#8a9099">Aucune activité pour ce projet.</div>
         <GanttChart v-else-if="viewMode === 'gantt'" :goals="goals" />
+
+        <!-- Vue Liste (tableau) — complète les cartes détaillées pour
+             parcourir beaucoup d'activités d'un coup d'œil ; l'édition fine
+             (avancement, blocage, assignation) reste dans la vue Cartes. -->
+        <div v-else-if="viewMode === 'tableau'" class="table-container">
+          <table class="w-full text-left border-collapse">
+            <thead>
+              <tr>
+                <th class="table-header px-6 py-4">Activité</th>
+                <th class="table-header px-6 py-4">Objectif</th>
+                <th class="table-header px-6 py-4">Statut</th>
+                <th class="table-header px-6 py-4">Progression</th>
+                <th class="table-header px-6 py-4">Échéance</th>
+                <th class="table-header px-6 py-4">Assigné(e)s</th>
+                <th class="table-header px-6 py-4"></th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="activity in filteredActivities" :key="activity.id" style="border-top:1px solid #f0f1f3">
+                <td class="px-6 py-4 font-semibold text-sm" style="color:#16215a">{{ activity.name }}</td>
+                <td class="px-6 py-4 text-xs" style="color:#4a8fa8">{{ activity.goal_title || '—' }}</td>
+                <td class="px-6 py-4"><span class="badge text-xs" :class="statusBadge(activity.status)">{{ statusLabel(activity.status) }}</span></td>
+                <td class="px-6 py-4">
+                  <div class="flex items-center gap-2">
+                    <div class="progress-track h-2" style="width:80px">
+                      <div class="progress-fill h-2" :style="`width:${activity.progress}%`"></div>
+                    </div>
+                    <span class="font-mono-label text-xs tabular-nums" style="color:#8a9099">{{ activity.progress }}%</span>
+                  </div>
+                </td>
+                <td class="px-6 py-4 text-xs" style="color:#8a9099">{{ formatDate(activity.end_date) }}</td>
+                <td class="px-6 py-4 text-xs" style="color:#8a9099">{{ assigneeNamesLabel(activity) }}</td>
+                <td class="px-6 py-4">
+                  <button v-if="isManager" class="text-[11px] font-semibold hover:underline" style="color:#8a9099" @click="openEditActivity(activity)">Modifier</button>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
         <div v-else class="grid grid-cols-1 md:grid-cols-2 gap-3">
           <div v-for="activity in filteredActivities" :key="activity.id" class="card-sm space-y-2">
             <div class="flex items-center justify-between">
@@ -895,7 +941,7 @@
 </template>
 
 <script setup>
-import { ref, reactive, computed, onMounted, onBeforeUnmount, nextTick } from 'vue'
+import { ref, reactive, computed, watch, onMounted, onBeforeUnmount, nextTick } from 'vue'
 
 definePageMeta({ layout: 'default' })
 
@@ -961,6 +1007,17 @@ const assigneeIdsByActivity = ref({})
     { key: 'discussion', label: 'Discussion' },
   ]
 const activeSection = ref('objectives')
+
+// "Cadre logique" is one of 6 sous-onglets but was being fetched
+// unconditionally on every project-detail page load regardless of whether
+// the user ever opens that tab — loaded lazily on first visit instead.
+const logframeLoaded = ref(false)
+watch(activeSection, (section) => {
+  if (section === 'logframe' && !logframeLoaded.value) {
+    logframeLoaded.value = true
+    loadLogframe()
+  }
+})
 
 // ── KPI Activités & Délais (onglet Activités) ────────────────────────────
 // loadingActivityKpis starts true so the stat row shows "Chargement..."
@@ -1044,12 +1101,24 @@ const projectTypes = ref([])
 const typeSelectorOpen = ref(false)
 const settingType = ref(false)
 
+const projectTypesLoaded = ref(false)
 const loadProjectTypes = async () => {
   try {
     const res = await apiFetch('/v1/project-types')
     projectTypes.value = res.data || []
+    projectTypesLoaded.value = true
   } catch {
     projectTypes.value = []
+  }
+}
+
+// The type selector is opt-in (a manager clicks "Changer le type") — most
+// project-detail visits never open it, so its catalogue is fetched lazily
+// on first open rather than unconditionally on every page load.
+const toggleTypeSelector = () => {
+  typeSelectorOpen.value = !typeSelectorOpen.value
+  if (typeSelectorOpen.value && !projectTypesLoaded.value) {
+    loadProjectTypes()
   }
 }
 
@@ -1111,7 +1180,13 @@ const addMember = async (user) => {
 }
 
 const removeMember = async (member) => {
-  if (!confirm(`Retirer ${member.name} de l'équipe du projet ? Ses activités assignées redeviendront non assignées.`)) return
+  const confirmed = await useConfirm().confirm({
+    title: `Retirer ${member.name} de l'équipe du projet ?`,
+    description: 'Ses activités assignées redeviendront non assignées.',
+    confirmLabel: 'Retirer',
+    color: 'danger',
+  })
+  if (!confirmed) return
   try {
     const res = await apiFetch(`/v1/projects/${route.params.id}/team/${member.id}`, { method: 'DELETE' })
     project.value = res.data
@@ -1249,7 +1324,13 @@ const saveGoal = async () => {
 
 const removeGoal = async (goal) => {
   const label = goal.title || goal.name
-  if (!confirm(`Es-tu sûr de vouloir supprimer l'objectif "${label}" ? Cette action est irréversible.`)) return
+  const confirmed = await useConfirm().confirm({
+    title: `Supprimer l'objectif "${label}" ?`,
+    description: 'Cette action est irréversible.',
+    confirmLabel: 'Supprimer',
+    color: 'danger',
+  })
+  if (!confirmed) return
   try {
     await apiFetch(`/v1/projects/${route.params.id}/goals/${goal.id}`, { method: 'DELETE' })
     await loadGoals()
@@ -1384,6 +1465,19 @@ const loadActivities = async () => {
   try {
     const res = await apiFetch(`/v1/projects/${route.params.id}/activities`)
     projectActivities.value = res.data || []
+
+    // GoalController::WITH now eager-loads activities.assignees directly, so
+    // loadGoals() is self-sufficient — this is now just a secondary sync,
+    // keeping the flat list's own assignee cache consistent for the parts
+    // of this page (isAssignedToMe, toggleAssignee) that read it directly.
+    for (const activity of projectActivities.value) {
+      assigneeIdsByActivity.value[activity.id] = (activity.assignees || []).map((a) => a.id)
+    }
+    for (const goal of goals.value) {
+      for (const activity of goal.activities || []) {
+        activity.assignee_ids = assigneeIdsByActivity.value[activity.id] || activity.assignee_ids || []
+      }
+    }
   } catch {
     projectActivities.value = []
   }
@@ -1449,7 +1543,13 @@ const saveActivity = async () => {
 }
 
 const removeActivity = async (activity) => {
-  if (!confirm(`Es-tu sûr de vouloir supprimer l'activité "${activity.name}" ? Cette action est irréversible.`)) return
+  const confirmed = await useConfirm().confirm({
+    title: `Supprimer l'activité "${activity.name}" ?`,
+    description: 'Cette action est irréversible.',
+    confirmLabel: 'Supprimer',
+    color: 'danger',
+  })
+  if (!confirmed) return
   try {
     await apiFetch(`/v1/projects/${route.params.id}/activities/${activity.id}`, { method: 'DELETE' })
     await Promise.all([loadGoals(), loadActivities()])
@@ -1514,9 +1614,13 @@ const calendarItems = computed(() => {
 const router = useRouter()
 
 const removeProject = async () => {
-  const message = `Es-tu sûr de vouloir supprimer le projet "${project.value.name}" ?`
-    + ' S\'il contient des activités ou dépenses, il sera archivé (restaurable). Sinon, suppression définitive.'
-  if (!confirm(message)) return
+  const confirmed = await useConfirm().confirm({
+    title: `Supprimer le projet "${project.value.name}" ?`,
+    description: "S'il contient des activités ou dépenses, il sera archivé (restaurable). Sinon, suppression définitive.",
+    confirmLabel: 'Supprimer',
+    color: 'danger',
+  })
+  if (!confirmed) return
   try {
     const res = await apiFetch(`/v1/projects/${route.params.id}`, { method: 'DELETE' })
     // Plan §2.1 — réponse différenciée archivage vs suppression définitive.
@@ -1528,7 +1632,11 @@ const removeProject = async () => {
 }
 
 const restoreProject = async () => {
-  if (!confirm(`Restaurer le projet "${project.value.name}" ?`)) return
+  const confirmed = await useConfirm().confirm({
+    title: `Restaurer le projet "${project.value.name}" ?`,
+    confirmLabel: 'Restaurer',
+  })
+  if (!confirmed) return
   try {
     const res = await apiFetch(`/v1/projects/${route.params.id}/restore`, { method: 'POST' })
     project.value = res.data
@@ -1555,9 +1663,13 @@ const loadGoals = async () => {
   try {
     const res = await apiFetch(`/v1/projects/${route.params.id}/goals`)
     goals.value = res.data || []
+    // The goals endpoint now eager-loads activities.assignees directly
+    // (GoalController::WITH) — this is the primary source, no longer
+    // dependent on loadActivities() having already run/won the race.
     for (const goal of goals.value) {
       for (const activity of goal.activities || []) {
-        activity.assignee_ids = assigneeIdsByActivity.value[activity.id] || []
+        activity.assignee_ids = (activity.assignees || []).map((a) => a.id)
+        assigneeIdsByActivity.value[activity.id] = activity.assignee_ids
       }
     }
   } catch {
@@ -1650,6 +1762,16 @@ const overdueAssignees = (activity) => {
   const ids = new Set(activity.assignee_ids || [])
   if (activity.responsible?.id) ids.add(activity.responsible.id)
   return (project.value?.members || []).filter((m) => ids.has(m.id))
+}
+
+// Vue Liste (tableau) des activités — noms plutôt qu'un simple compteur,
+// même résolution assignee_ids -> project.members qu'overdueAssignees
+// ci-dessus (mais sans se limiter au sous-ensemble "en retard").
+const assigneeNamesLabel = (activity) => {
+  const ids = new Set(activity.assignee_ids || [])
+  if (activity.responsible?.id) ids.add(activity.responsible.id)
+  const names = (project.value?.members || []).filter((m) => ids.has(m.id)).map((m) => m.name)
+  return names.length ? names.join(', ') : '—'
 }
 
 const reminding = ref({})
@@ -1819,14 +1941,27 @@ const saveLogframeEntry = async () => {
 }
 
 const removeLogframeEntry = async (entry) => {
-  if (!confirm('Supprimer cette entrée du cadre logique ?')) return
+  const confirmed = await useConfirm().confirm({
+    title: 'Supprimer cette entrée du cadre logique ?',
+    confirmLabel: 'Supprimer',
+    color: 'danger',
+  })
+  if (!confirmed) return
   await apiFetch(`/v1/projects/${route.params.id}/logframe/${entry.id}`, { method: 'DELETE' })
   await loadLogframe()
 }
 
 onMounted(async () => {
   if (!currentUser.value) await me().catch(() => {})
-  await Promise.all([loadProject(), loadGoals(), loadOrgUsers(), loadProjectTypes(), loadActivities(), loadGoalGroups(), loadKpis(), loadActivityKpis(), loadLogframe(), loadBudgetLines()])
+  // loadProjectTypes()/loadLogframe() are deferred to first-open of the
+  // type selector / "Cadre logique" tab respectively (see toggleTypeSelector
+  // and the activeSection watcher above) — most visits never touch either.
+  await Promise.all([loadProject(), loadGoals(), loadOrgUsers(), loadActivities(), loadGoalGroups(), loadKpis(), loadActivityKpis(), loadBudgetLines()])
+
+  if (activeSection.value === 'logframe' && !logframeLoaded.value) {
+    logframeLoaded.value = true
+    loadLogframe()
+  }
 
   // Deep-link from a comment/mention notification (CommentController) — the
   // Discussion card only exists once `project` has loaded AND the

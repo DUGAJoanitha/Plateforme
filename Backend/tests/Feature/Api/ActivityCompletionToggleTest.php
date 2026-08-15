@@ -39,6 +39,21 @@ class ActivityCompletionToggleTest extends TestCase
         return $user;
     }
 
+    public function test_toggle_completion_is_rejected_from_pending(): void
+    {
+        $this->loginAs('coordinator');
+        $activity = Activity::factory()->create([
+            'project_id' => $this->project->id,
+            'status' => 'pending',
+            'progress' => 0,
+        ]);
+
+        $this->putJson("/api/v1/projects/{$this->project->id}/activities/{$activity->id}/toggle-completion")
+            ->assertStatus(422);
+
+        $this->assertDatabaseHas('activities', ['id' => $activity->id, 'status' => 'pending']);
+    }
+
     public function test_marking_an_activity_complete_sets_progress_to_100(): void
     {
         $this->loginAs('coordinator');
@@ -90,7 +105,11 @@ class ActivityCompletionToggleTest extends TestCase
     public function test_manager_can_toggle_even_when_not_assigned(): void
     {
         $this->loginAs('coordinator');
-        $activity = Activity::factory()->create(['project_id' => $this->project->id, 'progress' => 10]);
+        // Explicit status: the factory's default is random across all
+        // statuses including 'pending', which a plain toggle can no longer
+        // complete directly (see abortIfCompletingFromPending) — this test
+        // is about WHO can toggle, not about that transition rule.
+        $activity = Activity::factory()->create(['project_id' => $this->project->id, 'status' => 'in_progress', 'progress' => 10]);
 
         $this->putJson("/api/v1/projects/{$this->project->id}/activities/{$activity->id}/toggle-completion")
             ->assertStatus(200);
@@ -115,7 +134,8 @@ class ActivityCompletionToggleTest extends TestCase
     public function test_assignee_via_pivot_can_toggle(): void
     {
         $agent = User::factory()->create(['org_id' => $this->org->id, 'role' => 'field_agent']);
-        $activity = Activity::factory()->create(['project_id' => $this->project->id, 'progress' => 20]);
+        // Explicit status — same reasoning as test_manager_can_toggle_even_when_not_assigned above.
+        $activity = Activity::factory()->create(['project_id' => $this->project->id, 'status' => 'in_progress', 'progress' => 20]);
         $activity->assignees()->attach($agent->id);
 
         Sanctum::actingAs($agent, ['*']);

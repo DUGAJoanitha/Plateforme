@@ -1,6 +1,8 @@
 <template>
   <div class="app-shell">
    <ToastContainer />
+   <ConfirmDialog />
+   <PromptDialog />
    <div class="app-card">
     <!-- ── Sidebar ──────────────────────────────────────── -->
     <aside class="sidebar-root w-64 flex flex-col flex-shrink-0">
@@ -14,8 +16,9 @@
       </div>
 
       <!-- Quick-create — distinct from the topbar's "+ Créer" dropdown: a
-           single-purpose shortcut straight to the most common action. -->
-      <div class="px-4 pb-4">
+           single-purpose shortcut straight to the most common action.
+           Hidden for roles that don't create projects (ProjectPolicy::create). -->
+      <div v-if="canCreateProject" class="px-4 pb-4">
         <button type="button" class="new-project-btn" @click="router.push('/projects?create=1')">
           <span class="text-base leading-none">+</span>
           <span>Nouveau projet</span>
@@ -177,9 +180,11 @@
 
     <!-- ── Main content ─────────────────────────────────── -->
     <div class="flex-1 flex flex-col min-w-0">
-      <!-- Topbar: present on every page, hosts the centralized "+ Créer" button -->
+      <!-- Topbar: present on every page, hosts the centralized "+ Créer" button
+           (hidden for roles that don't create projects — same list as the
+           sidebar shortcut above, ProjectPolicy::create). -->
       <header class="topbar flex items-center justify-end px-6 py-3 flex-shrink-0">
-        <CreateMenu />
+        <CreateMenu v-if="canCreateProject" />
       </header>
       <main class="flex-1 overflow-y-auto content-pane">
         <slot />
@@ -197,6 +202,11 @@ const { currentUser, me, logout: authLogout } = useAuth()
 const { subscribeRealtime } = useNotifications()
 
 const isSuperAdmin = computed(() => currentUser.value?.role === 'super_admin')
+
+// Project creation is a planning decision (ProjectPolicy::create — backend
+// enforces the same list) — these roles keep every other capability, just
+// not initiating a brand new project.
+const canCreateProject = computed(() => !['super_admin', 'se_manager', 'accountant', 'partner'].includes(currentUser.value?.role))
 
 const initials = computed(() => {
   const name = currentUser.value?.name

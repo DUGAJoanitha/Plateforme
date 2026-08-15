@@ -527,42 +527,55 @@ const updateAssumptionStatus = async (a, status) => {
 }
 
 const removeAssumption = async (a) => {
-  if (!confirm('Supprimer cette hypothèse ?')) return
+  const confirmed = await useConfirm().confirm({
+    title: 'Supprimer cette hypothèse ?',
+    confirmLabel: 'Supprimer',
+    color: 'danger',
+  })
+  if (!confirmed) return
   await apiFetch(`/v1/assumptions/${a.id}`, { method: 'DELETE' })
   await loadAssumptions()
 }
 
 const loadRisks = async () => {
   typeRequiredMessage.value = ''
-  if (!selectedProjectId.value) {
+  const projectId = selectedProjectId.value
+  if (!projectId) {
     risks.value = []
     return
   }
   loading.value = true
   try {
-    const res = await apiFetch(`/v1/projects/${selectedProjectId.value}/risks`)
+    const res = await apiFetch(`/v1/projects/${projectId}/risks`)
+    // The user may have switched projects while this request was in flight
+    // (the dev server alone can take several seconds) — a stale response
+    // landing after the switch must not overwrite the newly selected
+    // project's data with the old one's.
+    if (selectedProjectId.value !== projectId) return
     risks.value = res.data || []
   } catch {
-    risks.value = []
+    if (selectedProjectId.value === projectId) risks.value = []
   } finally {
-    loading.value = false
+    if (selectedProjectId.value === projectId) loading.value = false
   }
-  await loadSuggestions()
+  if (selectedProjectId.value === projectId) await loadSuggestions()
 }
 
 const loadSuggestions = async () => {
-  if (!selectedProjectId.value) {
+  const projectId = selectedProjectId.value
+  if (!projectId) {
     suggestions.value = []
     return
   }
   loadingSuggestions.value = true
   try {
-    const res = await apiFetch(`/v1/projects/${selectedProjectId.value}/risks/suggestions`)
+    const res = await apiFetch(`/v1/projects/${projectId}/risks/suggestions`)
+    if (selectedProjectId.value !== projectId) return
     suggestions.value = res.data || []
   } catch {
-    suggestions.value = []
+    if (selectedProjectId.value === projectId) suggestions.value = []
   } finally {
-    loadingSuggestions.value = false
+    if (selectedProjectId.value === projectId) loadingSuggestions.value = false
   }
 }
 
@@ -679,7 +692,12 @@ const updateStatus = async (risk, status) => {
 }
 
 const removeRisk = async (risk) => {
-  if (!confirm('Supprimer ce risque ?')) return
+  const confirmed = await useConfirm().confirm({
+    title: 'Supprimer ce risque ?',
+    confirmLabel: 'Supprimer',
+    color: 'danger',
+  })
+  if (!confirmed) return
   await apiFetch(`/v1/risks/${risk.id}`, { method: 'DELETE' })
   await loadRisks()
 }

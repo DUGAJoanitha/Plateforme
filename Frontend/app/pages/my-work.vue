@@ -3,7 +3,7 @@
     <!-- Greeting -->
     <div class="page-header">
       <div>
-        <h1 class="page-title">Salut, {{ firstName }} 👋</h1>
+        <h1 class="page-title">Salut, {{ firstName }}</h1>
         <p class="page-subtitle">{{ greetingSubtitle }}</p>
       </div>
     </div>

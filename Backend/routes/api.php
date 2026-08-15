@@ -219,6 +219,7 @@ Route::middleware(['auth:sanctum', 'abilities:*', 'password.changed', 'onboardin
             Route::put('/{activity}', [ActivityController::class, 'update']);
             Route::put('/{activity}/progress', [ActivityController::class, 'updateProgress']);
             Route::put('/{activity}/toggle-completion', [ActivityController::class, 'toggleCompletion']);
+            Route::put('/{activity}/status', [ActivityController::class, 'setStatus']);
             Route::put('/{activity}/assignees', [ActivityController::class, 'syncAssignees']);
             Route::post('/{activity}/complete', [ActivityController::class, 'complete']);
             Route::post('/{activity}/block', [ActivityController::class, 'block']);

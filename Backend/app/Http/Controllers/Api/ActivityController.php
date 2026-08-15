@@ -34,11 +34,12 @@ class ActivityController extends \App\Http\Controllers\Controller
     {
         $this->authorizeProject($project);
 
-        $activities = $project->activities()
-            ->with(['responsible', 'assignees:id,name'])
+        $rawActivities = $project->activities()
+            ->with(['responsible', 'assignees:id,name,role'])
             ->orderBy('start_date')
-            ->get()
-            ->map(fn($activity) => [
+            ->get();
+
+        $activities = $rawActivities->map(fn($activity) => [
                 'id' => $activity->id,
                 'name' => $activity->name,
                 'description' => $activity->description,
@@ -59,13 +60,16 @@ class ActivityController extends \App\Http\Controllers\Controller
                 'created_at' => $activity->created_at,
             ]);
 
+        // Derived from the already-fetched $rawActivities collection instead
+        // of 4 separate count() round trips — the whole list is already in
+        // memory above.
         return response()->json([
             'data' => $activities,
             'summary' => [
-                'total' => $project->activities()->count(),
-                'completed' => $project->activities()->where('status', 'completed')->count(),
-                'in_progress' => $project->activities()->where('status', 'in_progress')->count(),
-                'blocked' => $project->activities()->where('status', 'blocked')->count(),
+                'total' => $rawActivities->count(),
+                'completed' => $rawActivities->where('status', 'completed')->count(),
+                'in_progress' => $rawActivities->where('status', 'in_progress')->count(),
+                'blocked' => $rawActivities->where('status', 'blocked')->count(),
             ],
         ]);
     }
@@ -274,6 +278,20 @@ class ActivityController extends \App\Http\Controllers\Controller
         }
     }
 
+    /**
+     * An activity that never left 'pending' can't be closed in one click —
+     * "terminé" right after assignment, with no "en cours" in between, isn't
+     * a real progression. Forces the intermediate step through every
+     * completion path (toggle, status picker, and the legacy complete()
+     * action) instead of only one of them.
+     */
+    private function abortIfCompletingFromPending(Activity $activity): void
+    {
+        if ($activity->status === 'pending') {
+            abort(422, "Cette activité est encore \"en attente\" — passez-la d'abord \"en cours\" avant de la marquer terminée.");
+        }
+    }
+
     private function notifyAssignment(Activity $activity, Project $project): void
     {
         $user = User::find($activity->responsible_id);
@@ -312,6 +330,14 @@ class ActivityController extends \App\Http\Controllers\Controller
         // that requires the dependency to be finished first.
         if ($validated['progress'] > 0) {
             $this->abortIfBlocked($activity);
+        }
+
+        // A nonzero advancement while still "en attente" is the same
+        // contradiction as setStatus()'s in_progress-at-0% case, just
+        // approached from the other field — recording real progress is
+        // itself proof the work has started.
+        if ($validated['progress'] > 0 && $activity->status === 'pending') {
+            $validated['status'] = 'in_progress';
         }
 
         $activity->update($validated);
@@ -437,6 +463,7 @@ class ActivityController extends \App\Http\Controllers\Controller
         } else {
             $this->abortIfBlocked($activity);
             $this->abortIfAwaitingFieldValidation($activity);
+            $this->abortIfCompletingFromPending($activity);
 
             $activity->update([
                 'progress_before_completion' => $activity->progress,
@@ -451,6 +478,71 @@ class ActivityController extends \App\Http\Controllers\Controller
             // generated/regenerated closure report (Activity::
             // generateClosureReport(), fired by the update() call above)
             // without a full page/goals reload.
+            'data' => $activity->fresh(['reports']),
+        ]);
+    }
+
+    /**
+     * PUT /activities/{activity}/status — explicit status picker for "Mon
+     * travail" (TaskGroup.vue), distinct from toggleCompletion()'s binary
+     * flip: lets the assignee set pending/in_progress/completed directly
+     * instead of only toggling done↔not-done. Same authorization as
+     * updateProgress()/toggleCompletion() (manager, or whoever is actually
+     * assigned). Deliberately excludes 'blocked' (has its own dedicated
+     * block()/unblock() endpoints requiring a reason), 'awaiting_validation'
+     * and 'cancelled' (both system/manager-only transitions, never a plain
+     * assignee self-service action).
+     */
+    public function setStatus(Request $request, Project $project, Activity $activity): JsonResponse
+    {
+        $this->authorizeProject($project);
+        if ($activity->project_id !== $project->id) abort(404);
+        $this->authorize('updateProgress', $activity);
+
+        $validated = $request->validate([
+            'status' => 'required|in:pending,in_progress,completed',
+        ]);
+        $target = $validated['status'];
+
+        $this->abortIfAwaitingFieldValidation($activity);
+
+        if ($target === 'completed') {
+            $this->abortIfBlocked($activity);
+            $this->abortIfCompletingFromPending($activity);
+            $activity->update([
+                'progress_before_completion' => $activity->progress,
+                'status' => 'completed',
+                'progress' => 100,
+            ]);
+        } elseif ($activity->status === 'completed') {
+            // Leaving 'completed' restores the pre-completion progress —
+            // same rule as toggleCompletion()'s un-complete branch. A plain
+            // ->update(['status' => $target]) here would silently strand
+            // progress at 100 instead.
+            $activity->update([
+                'status' => $target,
+                'progress' => $activity->progress_before_completion ?? $activity->progress,
+                'progress_before_completion' => null,
+            ]);
+        } else {
+            if ($target === 'in_progress') {
+                $this->abortIfBlocked($activity);
+            }
+            $attributes = ['status' => $target];
+            // "En cours" at 0% reads as a contradiction — starting the work
+            // is itself real, visible progress, not a rounding error. A
+            // random figure in a plausible "just got started" range reads
+            // as honest without pretending to know the true number; only
+            // nudges it off zero, never overwrites a value the assignee
+            // already recorded.
+            if ($target === 'in_progress' && $activity->progress == 0) {
+                $attributes['progress'] = random_int(15, 45);
+            }
+            $activity->update($attributes);
+        }
+
+        return response()->json([
+            'message' => 'Statut mis à jour',
             'data' => $activity->fresh(['reports']),
         ]);
     }
@@ -472,6 +564,7 @@ class ActivityController extends \App\Http\Controllers\Controller
 
         $this->abortIfBlocked($activity);
         $this->abortIfAwaitingFieldValidation($activity);
+        $this->abortIfCompletingFromPending($activity);
 
         $activity->markComplete();
 

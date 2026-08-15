@@ -17,6 +17,21 @@ use App\Models\User;
  */
 class ProjectPolicy
 {
+    /**
+     * Project creation is a planning decision, not an oversight one —
+     * restricted to the roles that actually run the project day to day.
+     * super_admin, se_manager, accountant and partner keep every OTHER
+     * capability they already had (viewing, editing where update() already
+     * allows it, managing finance, etc.) — only initiating a brand new
+     * project is off the table for them. Previously unguarded entirely:
+     * store() called no policy at all, so any authenticated org member
+     * could create a project via the API regardless of what the UI showed.
+     */
+    public function create(User $user): bool
+    {
+        return ! in_array($user->role, ['super_admin', 'se_manager', 'accountant', 'partner'], true);
+    }
+
     public function update(User $user, Project $project): bool
     {
         return in_array($user->role, ['coordinator', 'se_manager', 'super_admin'], true);

@@ -114,6 +114,43 @@ class DashboardTest extends TestCase
         $this->assertEquals([$myActivity->id], $activityIds->all());
     }
 
+    /**
+     * pending_upload counts submissions with a null synced_at — a real
+     * offline-queued item not yet uploaded. Regression guard for
+     * FieldController::submitData() leaving synced_at null on every
+     * submission (the only endpoint the app actually submits through),
+     * which made this counter climb forever and never come back down.
+     */
+    public function test_field_agent_dashboard_pending_upload_reflects_actual_sync_state(): void
+    {
+        $agent = User::factory()->create(['org_id' => $this->org->id, 'role' => 'field_agent']);
+        $form = FieldForm::create([
+            'project_id' => $this->project->id,
+            'name' => 'Fiche de visite',
+            'schema_json' => json_encode(['fields' => []]),
+        ]);
+
+        // A genuinely un-synced, offline-queued submission.
+        \App\Models\FieldSubmission::factory()->create([
+            'form_id' => $form->id,
+            'agent_id' => $agent->id,
+            'synced_at' => null,
+        ]);
+
+        Sanctum::actingAs($agent, ['*']);
+        $before = $this->getJson('/api/v1/field-agent/dashboard')->assertStatus(200)->json('data.sync_status.pending_upload');
+        $this->assertSame(1, $before);
+
+        // Submitting through the real endpoint must count as synced immediately.
+        $this->postJson(
+            "/api/v1/projects/{$this->project->id}/field/forms/{$form->id}/submit",
+            ['data_json' => json_encode(['note' => 'ok'])]
+        )->assertStatus(201);
+
+        $after = $this->getJson('/api/v1/field-agent/dashboard')->assertStatus(200)->json('data.sync_status.pending_upload');
+        $this->assertSame(1, $after);
+    }
+
     public function test_field_agent_cannot_access_accountant_dashboard(): void
     {
         $agent = User::factory()->create(['org_id' => $this->org->id, 'role' => 'field_agent']);

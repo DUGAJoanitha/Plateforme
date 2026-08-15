@@ -64,9 +64,15 @@
           <div v-if="sub.photo_urls?.length" class="mb-4">
             <p class="text-xs font-semibold mb-2" style="color:#16215a">Photos soumises</p>
             <div class="flex flex-wrap gap-2">
-              <a v-for="(url, i) in sub.photo_urls" :key="i" :href="url" target="_blank" rel="noopener">
+              <button
+                v-for="(url, i) in sub.photo_urls"
+                :key="i"
+                type="button"
+                class="p-0 border-0 bg-transparent cursor-pointer"
+                @click="openLightbox(sub.photo_urls, i)"
+              >
                 <img :src="url" class="w-24 h-24 object-cover rounded-lg" style="border:1px solid #e7e8ea" alt="Photo soumise" />
-              </a>
+              </button>
             </div>
           </div>
 
@@ -143,11 +149,20 @@
         </div>
       </div>
     </template>
+
+    <PhotoLightbox v-model="lightboxIndex" :images="lightboxImages" />
   </div>
 </template>
 
 <script setup>
 import { ref, computed, onMounted, nextTick } from 'vue'
+
+const lightboxImages = ref([])
+const lightboxIndex = ref(null)
+const openLightbox = (images, index) => {
+  lightboxImages.value = images
+  lightboxIndex.value = index
+}
 
 definePageMeta({ layout: 'default' })
 
@@ -180,19 +195,25 @@ const flaggedChecks = (sub) => (sub.fraud_check_results || []).filter((c) => c.r
 const formatDate = (v) => (v ? new Date(v).toLocaleString('fr-FR') : '—')
 
 const load = async () => {
-  if (!selectedProjectId.value) {
+  const projectId = selectedProjectId.value
+  if (!projectId) {
     submissions.value = []
     return
   }
   loading.value = true
   try {
-    const res = await apiFetch(`/v1/projects/${selectedProjectId.value}/field/submissions?status=flagged_fraud`)
+    const res = await apiFetch(`/v1/projects/${projectId}/field/submissions?status=flagged_fraud`)
+    // A slow, still in-flight request for a project the user has since
+    // switched away from must not overwrite the newly selected project's
+    // data (see the identical fix/comment in risks.vue/kpis.vue/finance.vue).
+    if (selectedProjectId.value !== projectId) return
     submissions.value = res.data?.data || res.data || []
   } catch {
-    submissions.value = []
+    if (selectedProjectId.value === projectId) submissions.value = []
   } finally {
-    loading.value = false
+    if (selectedProjectId.value === projectId) loading.value = false
   }
+  if (selectedProjectId.value !== projectId) return
 
   // Deep-link from a "system_message" fraud-flag notification.
   const highlightSubmissionId = Number(route.query.submission)

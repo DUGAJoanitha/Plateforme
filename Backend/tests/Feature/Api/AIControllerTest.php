@@ -396,8 +396,15 @@ class AIControllerTest extends TestCase
     {
         config(['services.openai.key' => null, 'services.gemini.key' => 'test-gemini-key']);
 
-        $this->project->update(['name' => 'Programme Eau Potable', 'budget_total' => 5000000]);
+        // The budget line is created BEFORE budget_total, not after: setting
+        // budget_total on a project with zero lines auto-seeds a "Budget
+        // général" default line (see Project::booted()), which would add
+        // its own allocated/spent into the sums this test's assertion below
+        // matches on. Creating this line first means that hook sees an
+        // existing line and skips, leaving the org-wide totals exactly
+        // this one line's numbers, as the test expects.
         BudgetLine::factory()->create(['project_id' => $this->project->id, 'allocated' => 1000000, 'spent' => 300000]);
+        $this->project->update(['name' => 'Programme Eau Potable', 'budget_total' => 5000000]);
 
         $otherOrg = \App\Models\Organisation::factory()->create();
         $otherProject = Project::factory()->create(['org_id' => $otherOrg->id, 'name' => 'Projet Concurrent Confidentiel']);

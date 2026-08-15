@@ -296,18 +296,23 @@ const formatDate = (v) => v ? new Date(v).toLocaleDateString('fr-FR') : ''
 const formatDateTime = (v) => v ? new Date(v).toLocaleString('fr-FR', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }) : ''
 
 const load = async () => {
-  if (!selectedProjectId.value) {
+  const projectId = selectedProjectId.value
+  if (!projectId) {
     reports.value = []
     return
   }
   loading.value = true
   try {
-    const res = await apiFetch(`/v1/projects/${selectedProjectId.value}/reports`)
+    const res = await apiFetch(`/v1/projects/${projectId}/reports`)
+    // A slow, still in-flight request for a project the user has since
+    // switched away from must not overwrite the newly selected project's
+    // data (see the identical fix/comment in risks.vue/kpis.vue/finance.vue).
+    if (selectedProjectId.value !== projectId) return
     reports.value = res.data?.data || res.data || []
   } catch {
-    reports.value = []
+    if (selectedProjectId.value === projectId) reports.value = []
   } finally {
-    loading.value = false
+    if (selectedProjectId.value === projectId) loading.value = false
   }
 }
 
@@ -328,7 +333,12 @@ const generateReport = async () => {
 const { downloadReport: download } = useReportDownload()
 
 const remove = async (report) => {
-  if (!confirm('Supprimer ce rapport ?')) return
+  const confirmed = await useConfirm().confirm({
+    title: 'Supprimer ce rapport ?',
+    confirmLabel: 'Supprimer',
+    color: 'danger',
+  })
+  if (!confirmed) return
   await apiFetch(`/v1/reports/${report.id}`, { method: 'DELETE' })
   await load()
 }
@@ -411,18 +421,20 @@ const checkInLabel = (s) => checkInStatuses.find(o => o.value === s)?.label || s
 const checkInBadge = (s) => s === 'on_track' ? 'badge-success' : s === 'at_risk' ? 'badge-warning' : 'badge-error'
 
 const loadCheckIns = async () => {
-  if (!selectedProjectId.value) {
+  const projectId = selectedProjectId.value
+  if (!projectId) {
     checkIns.value = []
     return
   }
   loadingCheckIns.value = true
   try {
-    const res = await apiFetch(`/v1/projects/${selectedProjectId.value}/check-ins`)
+    const res = await apiFetch(`/v1/projects/${projectId}/check-ins`)
+    if (selectedProjectId.value !== projectId) return
     checkIns.value = res.data || []
   } catch {
-    checkIns.value = []
+    if (selectedProjectId.value === projectId) checkIns.value = []
   } finally {
-    loadingCheckIns.value = false
+    if (selectedProjectId.value === projectId) loadingCheckIns.value = false
   }
 }
 

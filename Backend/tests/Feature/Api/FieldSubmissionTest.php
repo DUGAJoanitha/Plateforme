@@ -44,6 +44,28 @@ class FieldSubmissionTest extends TestCase
         $this->assertDatabaseHas('field_submissions', ['form_id' => $this->form->id, 'agent_id' => $agent->id, 'status' => 'pending']);
     }
 
+    /**
+     * synced_at was left null here — the ONLY endpoint the mobile app
+     * actually submits through — so DashboardController's pending_upload
+     * count (whereNull synced_at) counted every submission an agent had
+     * ever made, forever, no matter how long ago it was validated. Reaching
+     * the server through this request IS what "synced" means.
+     */
+    public function test_submitting_data_marks_the_submission_as_synced(): void
+    {
+        $agent = User::factory()->create(['org_id' => $this->project->org_id, 'role' => 'field_agent']);
+        Sanctum::actingAs($agent, ['*']);
+
+        $response = $this->postJson(
+            "/api/v1/projects/{$this->project->id}/field/forms/{$this->form->id}/submit",
+            ['data_json' => json_encode(['note' => 'ok'])]
+        );
+
+        $response->assertStatus(201);
+        $submissionId = $response->json('data.id');
+        $this->assertNotNull(\App\Models\FieldSubmission::find($submissionId)->synced_at);
+    }
+
     public function test_cannot_submit_data_for_other_org_project(): void
     {
         $otherOrg = Organisation::factory()->create();

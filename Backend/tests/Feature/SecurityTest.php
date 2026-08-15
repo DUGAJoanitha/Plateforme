@@ -94,4 +94,57 @@ class SecurityTest extends TestCase
             $this->getJson("/api/v1/projects/{$project->id}")->assertStatus(200);
         }
     }
+
+    /**
+     * GET /projects (used by every project-selector dropdown: Reports,
+     * Finance, KPIs, Risques, Terrain...) used to return every project in
+     * the org regardless of role, while authorizeProject() already rejected
+     * a partner opening one they don't fund — a partner could pick an
+     * unfunded project from the list and only find out it was never
+     * reachable after a confusing 403. The list must agree with what's
+     * actually reachable.
+     */
+    public function test_project_list_only_returns_funded_projects_for_partner(): void
+    {
+        $org = Organisation::factory()->create();
+        $partner = User::factory()->create(['org_id' => $org->id, 'role' => 'partner']);
+        $fundedProject = Project::factory()->create(['org_id' => $org->id]);
+        $otherProject = Project::factory()->create(['org_id' => $org->id]);
+        $fundedProject->members()->attach($partner->id);
+
+        Sanctum::actingAs($partner, ['*']);
+        $ids = collect($this->getJson('/api/v1/projects')->assertStatus(200)->json('data'))->pluck('id');
+
+        $this->assertTrue($ids->contains($fundedProject->id));
+        $this->assertFalse($ids->contains($otherProject->id));
+    }
+
+    /**
+     * ProjectPolicy::create() — project creation is a planning decision, not
+     * an oversight one. Previously unguarded entirely: store() called no
+     * policy at all, so any authenticated org member could create a project
+     * via the API regardless of what the UI showed.
+     */
+    public function test_only_certain_roles_can_create_a_project(): void
+    {
+        $org = Organisation::factory()->create();
+        $payload = [
+            'name' => 'Nouveau projet',
+            'budget_total' => 1000,
+            'start_date' => now()->toDateString(),
+            'end_date' => now()->addMonth()->toDateString(),
+        ];
+
+        foreach (['super_admin', 'se_manager', 'accountant', 'partner'] as $role) {
+            $user = User::factory()->create(['org_id' => $org->id, 'role' => $role]);
+            Sanctum::actingAs($user, ['*']);
+            $this->postJson('/api/v1/projects', $payload)->assertStatus(403);
+        }
+
+        foreach (['coordinator', 'field_agent'] as $role) {
+            $user = User::factory()->create(['org_id' => $org->id, 'role' => $role]);
+            Sanctum::actingAs($user, ['*']);
+            $this->postJson('/api/v1/projects', $payload)->assertStatus(201);
+        }
+    }
 }

@@ -4,6 +4,7 @@ namespace App\Http\Controllers\Api;
 
 use App\Concerns\AuthorizesOrganisation;
 use App\Http\Controllers\Controller;
+use App\Http\Resources\ProjectListResource;
 use App\Http\Resources\ProjectResource;
 use App\Jobs\GenerateBudgetSuggestionsJob;
 use App\Jobs\GenerateRiskSuggestionsJob;
@@ -52,6 +53,18 @@ class ProjectController extends Controller
             ->with('programme', 'organisation')
             ->where('org_id', $request->user()->org_id);
 
+        // Same restriction as AuthorizesOrganisation::authorizeProject() —
+        // a partner/bailleur must only ever see the project(s) they
+        // actually fund, never every project in the org. Without this, the
+        // list showed every project (org-wide, like any other role), so a
+        // partner could pick one they don't fund from e.g. the Reports
+        // project selector and only find out via a 403 ("Unauthorized
+        // access to this project") after trying to generate it — the list
+        // and the per-project check disagreed about what they can reach.
+        if ($request->user()->role === 'partner') {
+            $query->whereHas('members', fn ($q) => $q->where('users.id', $request->user()->id));
+        }
+
         // Plan §2.2 — ?include_archived=true|false|only (défaut false =
         // comportement actuel inchangé : seuls les projets actifs).
         // NB : $request->string() renvoie un Stringable, jamais === à une
@@ -84,7 +97,7 @@ class ProjectController extends Controller
         $projects = $query->paginate($request->get('per_page', 15));
 
         return response()->json([
-            'data' => ProjectResource::collection($projects),
+            'data' => ProjectListResource::collection($projects),
             'meta' => [
                 'total' => $projects->total(),
                 'per_page' => $projects->perPage(),
@@ -99,12 +112,19 @@ class ProjectController extends Controller
      */
     public function store(Request $request): JsonResponse
     {
+        $this->authorize('create', Project::class);
+
         $validated = $request->validate([
             'name' => 'required|string|max:255',
             'description' => 'nullable|string',
             'budget_total' => 'required|numeric|min:0',
+            // start_date has no lower bound on purpose — antidating a project
+            // whose real-world start predates its entry on the platform is
+            // allowed. end_date has two independent floors: after its own
+            // start_date (unconditional), and never before today — a
+            // project can't be created already finished.
             'start_date' => 'required|date',
-            'end_date' => 'required|date|after:start_date',
+            'end_date' => 'required|date|after:start_date|after_or_equal:today',
             'programme_id' => 'nullable|exists:programmes,id',
             // Partie E: drives the KPI/risk AI suggestions and the "+" extra
             // fields picker (config/project_types.php) — nullable for
@@ -170,7 +190,11 @@ class ProjectController extends Controller
     {
         $this->authorizeProject($project);
 
-        $project->load(['activities', 'kpis', 'budgetLines', 'risks', 'members']);
+        // ProjectResource only ever reads 'members' (and 'programme') via
+        // whenLoaded() — activities/kpis/budgetLines/risks were being
+        // eager-loaded in full on every project-detail view and never
+        // serialized, wasted queries and memory.
+        $project->load(['members']);
 
         return response()->json([
             'data' => new ProjectResource($project),

@@ -6,7 +6,7 @@
         <h1 class="page-title">Projets</h1>
         <p class="page-subtitle">Gérez et suivez tous vos projets</p>
       </div>
-      <button class="btn-primary" @click="openCreate">
+      <button v-if="canCreateProject" class="btn-primary" @click="openCreate">
         <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
           <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 4v16m8-8H4" />
         </svg>
@@ -18,38 +18,13 @@
     <div v-if="formOpen" class="card space-y-4">
       <h2 class="font-display font-semibold text-sm text-on-surface">{{ editingId ? 'Modifier le projet' : 'Nouveau projet' }}</h2>
 
-      <!-- Étape 1 (création uniquement) : type de projet — détermine les
-           champs disponibles et les suggestions IA (budget/risques). -->
-      <template v-if="!editingId && formStep === 'type'">
-        <p class="text-xs" style="color:#8a9099">Choisissez le type de ce projet.</p>
-        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
-          <button
-            v-for="t in projectTypes"
-            :key="t.key"
-            type="button"
-            class="type-card text-left"
-            :class="{ 'type-card--selected': form.project_type === t.key }"
-            @click="selectType(t.key)"
-          >
-            <span class="text-sm font-semibold text-on-surface block">{{ t.label }}</span>
-            <span class="text-xs mt-1 block" style="color:#8a9099">{{ t.description }}</span>
-          </button>
-        </div>
-        <div class="flex gap-2">
-          <button class="btn-primary" :disabled="!form.project_type" @click="formStep = 'form'">Continuer</button>
-          <button class="btn-secondary" @click="formOpen = false">Annuler</button>
-        </div>
-      </template>
-
-      <!-- Étape 2 : formulaire — champs communs uniquement par défaut. -->
-      <template v-else>
-        <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+      <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
           <div class="md:col-span-2">
             <label class="block text-xs font-semibold text-on-surface mb-1.5">Nom</label>
             <input v-model="form.name" class="input-field" placeholder="Nom du projet" />
           </div>
           <div class="md:col-span-2">
-            <label class="block text-xs font-semibold text-on-surface mb-1.5">Description</label>
+            <label class="block text-xs font-semibold text-on-surface mb-1.5">Description (optionnel)</label>
             <!-- Plan §3.6 — éditeur de texte enrichi (remplace le textarea). -->
             <RichTextEditor v-model="form.description" placeholder="Description" />
           </div>
@@ -83,7 +58,9 @@
             </div>
             <div>
               <label class="block text-xs font-semibold text-on-surface mb-1.5">Fin</label>
-              <input v-model="form.end_date" type="date" class="input-field" :min="form.start_date || undefined" :disabled="isCoordinator && editingId" />
+              <!-- La date de fin ne peut être ni antérieure à aujourd'hui (un projet
+                   ne se crée pas déjà terminé) ni antérieure à son propre début. -->
+              <input v-model="form.end_date" type="date" class="input-field" :min="endDateMin" :disabled="isCoordinator && editingId" />
             </div>
           </div>
 
@@ -112,32 +89,6 @@
             </div>
           </template>
 
-          <!-- Champs spécifiques au type choisi (config/project_types.php),
-               ajoutés un par un via "+" — jamais tous actifs par défaut. -->
-          <div v-if="!editingId && form.project_type" class="md:col-span-2 space-y-3">
-            <div v-for="f in activeExtraFields" :key="f.name" class="flex items-start gap-2">
-              <div class="flex-1"><DynamicFormField :field="f" v-model="form.custom_fields[f.name]" /></div>
-              <button type="button" class="text-xs font-semibold hover:underline mt-6" style="color:#ba1a1a" @click="removeExtraField(f)">Retirer</button>
-            </div>
-            <div v-if="availableExtraFields.length">
-              <button type="button" class="btn-secondary" style="padding:6px 14px;font-size:12px" @click="extraFieldPickerOpen = !extraFieldPickerOpen">
-                + Ajouter un champ
-              </button>
-              <div v-if="extraFieldPickerOpen" class="flex flex-wrap gap-2 mt-2">
-                <button
-                  v-for="f in availableExtraFields"
-                  :key="f.name"
-                  type="button"
-                  class="text-xs px-3 py-1.5 rounded-full"
-                  style="background:#fff;color:#8a9099;border:1px solid #e7e8ea"
-                  @click="addExtraField(f)"
-                >
-                  + {{ f.label }}
-                </button>
-              </div>
-            </div>
-          </div>
-
           <!-- Plan §1.3 — équipe : multi-select avec recherche (badges/tags). -->
           <div v-if="!editingId" class="md:col-span-2">
             <UserMultiSelect
@@ -149,16 +100,14 @@
             />
             <p v-if="!orgUsers.length" class="text-xs mt-1" style="color:#8a9099">Aucun autre membre disponible.</p>
           </div>
-        </div>
-        <p v-if="formError" class="text-xs font-medium" style="color:#ba1a1a">{{ formError }}</p>
-        <div class="flex gap-2">
-          <button v-if="!editingId" class="btn-secondary" @click="formStep = 'type'">← Changer le type</button>
-          <button class="btn-primary" :disabled="saving" @click="saveProject">
-            {{ saving ? 'Enregistrement...' : (editingId ? 'Enregistrer' : 'Créer') }}
-          </button>
-          <button class="btn-secondary" @click="formOpen = false">Annuler</button>
-        </div>
-      </template>
+      </div>
+      <p v-if="formError" class="text-xs font-medium" style="color:#ba1a1a">{{ formError }}</p>
+      <div class="flex gap-2">
+        <button class="btn-primary" :disabled="saving" @click="saveProject">
+          {{ saving ? 'Enregistrement...' : (editingId ? 'Enregistrer' : 'Créer') }}
+        </button>
+        <button class="btn-secondary" @click="formOpen = false">Annuler</button>
+      </div>
     </div>
 
     <!-- Filters -->
@@ -180,14 +129,14 @@
           {{ mode === 'actifs' ? 'Actifs' : 'Archivés' }}
         </button>
       </div>
-      <!-- Plan §3.5 — bascule liste / carte SIG des projets. -->
+      <!-- Grille (cartes) / Liste (tableau) / Carte SIG (Plan §3.5). -->
       <div class="flex items-center gap-1 p-0.5 rounded-full" style="background:#eef0f2">
-        <button v-for="v in ['grid', 'map']" :key="v" @click="setViewMode(v)"
+        <button v-for="v in ['grid', 'list', 'map']" :key="v" @click="setViewMode(v)"
           class="font-mono-label text-label-sm px-4 py-1.5 rounded-full transition-all duration-200"
           :style="viewMode === v
             ? 'background:#16215a;color:#ffffff;font-weight:600'
             : 'color:#8a9099'">
-          {{ v === 'grid' ? 'Liste' : 'Carte' }}
+          {{ v === 'grid' ? 'Grille' : v === 'list' ? 'Liste' : 'Carte' }}
         </button>
       </div>
       <div class="ml-auto relative">
@@ -205,9 +154,64 @@
       <ProjectsMap v-else :projects="mapProjects" />
     </div>
 
-    <!-- Projects Grid -->
+    <!-- Projects List/Grid -->
     <div v-else-if="loading" class="text-sm" style="color:#8a9099">Chargement...</div>
     <div v-else-if="!filteredProjects.length" class="text-sm" style="color:#8a9099">Aucun projet trouvé.</div>
+
+    <!-- Vue Liste : tableau compact, une ligne par projet — complète la
+         grille de cartes pour parcourir/comparer beaucoup de projets d'un
+         coup d'œil (tri visuel par colonne plutôt que carte par carte). -->
+    <div v-else-if="viewMode === 'list'" class="table-container">
+      <table class="w-full text-left border-collapse">
+        <thead>
+          <tr>
+            <th class="table-header px-6 py-4">Projet</th>
+            <th class="table-header px-6 py-4">Statut</th>
+            <th class="table-header px-6 py-4">Santé</th>
+            <th class="table-header px-6 py-4">Progression</th>
+            <th class="table-header px-6 py-4">Échéance</th>
+            <th class="table-header px-6 py-4">Budget</th>
+            <th class="table-header px-6 py-4"></th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr v-for="project in filteredProjects" :key="project.id" style="border-top:1px solid #f0f1f3">
+            <td class="px-6 py-4">
+              <span v-if="project.archived_at" class="font-semibold text-sm" style="color:#16215a">{{ project.name }}</span>
+              <NuxtLink v-else :to="`/projects/${project.id}`" class="font-semibold text-sm hover:underline" style="color:#16215a">
+                {{ project.name }}
+              </NuxtLink>
+              <p v-if="project.archived_at" class="text-[11px] mt-0.5" style="color:#8a9099">Archivé le {{ formatDate(project.archived_at) }}</p>
+            </td>
+            <td class="px-6 py-4">
+              <span v-if="project.archived_at" class="badge badge-neutral">Archivé</span>
+              <span v-else class="badge" :class="statusBadge(project)">{{ statusLabel(project) }}</span>
+            </td>
+            <td class="px-6 py-4"><HealthBadge v-if="project.risk_score != null" :risk-score="project.risk_score" /></td>
+            <td class="px-6 py-4">
+              <div class="flex items-center gap-2">
+                <div class="progress-track h-2" style="width:80px">
+                  <div class="progress-fill h-2" :style="`width:${timeProgress(project)}%`"></div>
+                </div>
+                <span class="font-mono-label text-xs tabular-nums" style="color:#8a9099">{{ timeProgress(project) }}%</span>
+              </div>
+            </td>
+            <td class="px-6 py-4 text-xs" style="color:#8a9099">{{ formatDate(project.end_date) }}</td>
+            <td class="px-6 py-4 font-mono-label text-xs font-semibold" style="color:#16215a">{{ formatBudget(project.budget_total) }}</td>
+            <td class="px-6 py-4">
+              <div class="flex items-center gap-3 justify-end">
+                <button v-if="canRestoreProject && project.archived_at" class="text-[11px] font-semibold hover:underline" style="color:#16215a" @click="restoreProject(project)">Restaurer</button>
+                <template v-if="!project.archived_at">
+                  <button v-if="canEditProject" class="text-[11px] font-semibold hover:underline" style="color:#8a9099" @click="openEdit(project)">Modifier</button>
+                  <button v-if="canDeleteProject" class="text-[11px] font-semibold hover:underline" style="color:#ba1a1a" @click="removeProject(project)">Supprimer</button>
+                </template>
+              </div>
+            </td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
     <div v-else class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-5">
       <div v-for="project in filteredProjects" :key="project.id"
            class="card group hover:shadow-card-hover transition-all duration-200">
@@ -298,6 +302,19 @@ definePageMeta({ layout: 'default' })
 
 const { currentUser } = useAuth()
 
+// Antidating a project (start_date in the past — Plan §1.1) stays allowed
+// unconditionally, but end_date must never resolve to a project that's
+// already over the moment it's created: it can't be before today, and it
+// can't be before start_date either (an end before its own start makes no
+// sense regardless of today). The field's :min is whichever of the two is
+// later.
+const todayInput = new Date().toISOString().slice(0, 10)
+const endDateMin = computed(() => {
+  const start = form.start_date
+  if (!start) return todayInput
+  return start > todayInput ? start : todayInput
+})
+
 const activeFilter = ref('Tous')
 const filters = ['Tous', 'En cours', 'Planifié', 'En retard', 'Terminé']
 const archivedMode = ref(false)
@@ -323,50 +340,6 @@ const form = reactive({
   reference_lat_min: null, reference_lat_max: null, reference_lng_min: null, reference_lng_max: null,
 })
 
-// ── Partie E: project type (replaces the organisation-sector-driven extra
-// fields — config/project_types.php now drives the dynamic form and the AI
-// budget/risk suggestions, not config/sectors.php). ──────────────────────
-const projectTypes = ref([])
-const formStep = ref('type') // 'type' | 'form' — creation only, edit always goes straight to 'form'
-const activeExtraFieldNames = ref([])
-const extraFieldPickerOpen = ref(false)
-
-const selectedTypePreset = computed(() => projectTypes.value.find((t) => t.key === form.project_type) || null)
-const activeExtraFields = computed(() =>
-  (selectedTypePreset.value?.extra_fields || []).filter((f) => activeExtraFieldNames.value.includes(f.name))
-)
-const availableExtraFields = computed(() =>
-  (selectedTypePreset.value?.extra_fields || []).filter((f) => !activeExtraFieldNames.value.includes(f.name))
-)
-
-const selectType = (key) => {
-  form.project_type = key
-  activeExtraFieldNames.value = []
-  form.custom_fields = {}
-  extraFieldPickerOpen.value = false
-}
-
-const addExtraField = (field) => {
-  activeExtraFieldNames.value.push(field.name)
-  if (!(field.name in form.custom_fields)) {
-    form.custom_fields[field.name] = field.type === 'boolean' ? false : null
-  }
-}
-
-const removeExtraField = (field) => {
-  activeExtraFieldNames.value = activeExtraFieldNames.value.filter((n) => n !== field.name)
-  delete form.custom_fields[field.name]
-}
-
-const loadProjectTypes = async () => {
-  try {
-    const res = await apiFetch('/v1/project-types')
-    projectTypes.value = res.data || []
-  } catch {
-    projectTypes.value = []
-  }
-}
-
 // Priority 0/1 of the Modifier/Supprimer audit correction: gated to match
 // ProjectPolicy exactly (update: coordinator/se_manager/super_admin;
 // delete: coordinator/super_admin — se_manager can edit but not delete).
@@ -377,6 +350,8 @@ const isCoordinator = computed(() => currentUser.value?.role === 'coordinator')
 // Plan §2.1 — la restauration d'un projet archivé est réservée au super_admin
 // (ProjectPolicy::restore).
 const canRestoreProject = computed(() => currentUser.value?.role === 'super_admin')
+// ProjectPolicy::create — mêmes rôles que le raccourci de la barre latérale.
+const canCreateProject = computed(() => !['super_admin', 'se_manager', 'accountant', 'partner'].includes(currentUser.value?.role))
 
 const setArchivedMode = (archived) => {
   archivedMode.value = archived
@@ -512,9 +487,6 @@ const openCreate = () => {
   form.reference_lat_max = null
   form.reference_lng_min = null
   form.reference_lng_max = null
-  activeExtraFieldNames.value = []
-  extraFieldPickerOpen.value = false
-  formStep.value = 'type'
   formError.value = ''
   formOpen.value = true
 }
@@ -535,7 +507,6 @@ const openEdit = (project) => {
   form.reference_lat_max = project.reference_lat_max ?? null
   form.reference_lng_min = project.reference_lng_min ?? null
   form.reference_lng_max = project.reference_lng_max ?? null
-  formStep.value = 'form'
   formError.value = ''
   formOpen.value = true
 }
@@ -573,9 +544,13 @@ const saveProject = async () => {
 }
 
 const removeProject = async (project) => {
-  const message = `Es-tu sûr de vouloir supprimer le projet "${project.name}" ?`
-    + ' S\'il contient des activités ou dépenses, il sera archivé (restaurable). Sinon, suppression définitive.'
-  if (!confirm(message)) return
+  const confirmed = await useConfirm().confirm({
+    title: `Supprimer le projet "${project.name}" ?`,
+    description: "S'il contient des activités ou dépenses, il sera archivé (restaurable). Sinon, suppression définitive.",
+    confirmLabel: 'Supprimer',
+    color: 'danger',
+  })
+  if (!confirmed) return
   try {
     const res = await apiFetch(`/v1/projects/${project.id}`, { method: 'DELETE' })
     // Plan §2.1 — réponse différenciée archivage vs suppression définitive.
@@ -589,7 +564,11 @@ const removeProject = async (project) => {
 }
 
 const restoreProject = async (project) => {
-  if (!confirm(`Restaurer le projet "${project.name}" ?`)) return
+  const confirmed = await useConfirm().confirm({
+    title: `Restaurer le projet "${project.name}" ?`,
+    confirmLabel: 'Restaurer',
+  })
+  if (!confirmed) return
   try {
     await apiFetch(`/v1/projects/${project.id}/restore`, { method: 'POST' })
     alert('Projet restauré.')
@@ -601,10 +580,12 @@ const restoreProject = async (project) => {
 
 onMounted(async () => {
   if (!currentUser.value) await useAuth().me().catch(() => {})
-  await Promise.all([load(), loadProgrammes(), loadOrgUsers(), loadProjectTypes()])
-  // Deep-link from the centralized "+ Créer" button (topbar).
+  await Promise.all([load(), loadProgrammes(), loadOrgUsers()])
+  // Deep-link from the centralized "+ Créer" button (topbar) — that menu is
+  // itself hidden for roles that can't create a project, but guard the
+  // query param too in case of a stale link.
   const route = useRoute()
-  if (route.query.create) openCreate()
+  if (route.query.create && canCreateProject.value) openCreate()
   // Deep-link from the project detail page's "Modifier" button.
   if (route.query.edit) {
     const target = projects.value.find((p) => String(p.id) === String(route.query.edit))
@@ -612,23 +593,3 @@ onMounted(async () => {
   }
 })
 </script>
-
-<style scoped>
-.type-card {
-  padding: 16px;
-  border-radius: 1rem;
-  border: 1px solid #e7e8ea;
-  background: #fff;
-  transition: transform 0.2s ease, box-shadow 0.2s ease, border-color 0.2s ease;
-  cursor: pointer;
-}
-.type-card:hover {
-  transform: translateY(-2px);
-  box-shadow: 0 8px 20px rgba(136, 69, 49, 0.1);
-}
-.type-card--selected {
-  border-color: #16215a;
-  background: rgba(136, 69, 49, 0.06);
-  box-shadow: 0 6px 16px rgba(136, 69, 49, 0.14);
-}
-</style>

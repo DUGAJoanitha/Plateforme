@@ -37,6 +37,31 @@ class FinanceKpisTest extends TestCase
         $this->accountant = User::factory()->create(['org_id' => $this->org->id, 'role' => 'accountant']);
     }
 
+    /**
+     * The envelope set at project creation (budget_total) and the sum of
+     * budget lines actually created are two different numbers until every
+     * FCFA has been broken down into a line — the summary must expose both
+     * instead of only the line total, which used to make the envelope
+     * entered at creation look like it had vanished on the Finance page.
+     */
+    public function test_summary_exposes_the_project_budget_envelope_distinct_from_allocated_lines(): void
+    {
+        // Line created BEFORE budget_total is set: setting budget_total on a
+        // project with zero lines auto-seeds a "Budget général" line worth
+        // the full envelope (see Project::booted()), which would make the
+        // two figures equal instead of demonstrating that they legitimately
+        // diverge — e.g. the coordinator raises the envelope later without
+        // revisiting Finance to allocate the difference into a line.
+        BudgetLine::factory()->create(['project_id' => $this->project->id, 'allocated' => 3000000, 'spent' => 0]);
+        $this->project->update(['budget_total' => 12000000]);
+
+        Sanctum::actingAs($this->coordinator, ['*']);
+        $data = $this->getJson("/api/v1/projects/{$this->project->id}/finance/summary")->assertStatus(200)->json();
+
+        $this->assertEquals(3000000, $data['summary']['total_budget']);
+        $this->assertEquals(12000000, $data['summary']['project_budget_envelope']);
+    }
+
     public function test_overrun_percentage_is_zero_when_within_budget(): void
     {
         BudgetLine::factory()->create(['project_id' => $this->project->id, 'allocated' => 100000, 'spent' => 70000]);

@@ -103,6 +103,12 @@ class ActivityDependencyBlockingTest extends TestCase
     public function test_toggle_completion_succeeds_once_the_dependency_is_completed(): void
     {
         $this->prerequisite->update(['status' => 'completed']);
+        // The dependent starts 'pending' (see setUp) — a still-pending
+        // activity can't jump straight to 'completed' regardless of its
+        // dependency (see ActivityStatusEndpointTest::
+        // test_cannot_jump_directly_from_pending_to_completed), so it has to
+        // move to 'in_progress' first, same as any real workflow.
+        $this->dependent->update(['status' => 'in_progress']);
         Sanctum::actingAs($this->coordinator, ['*']);
 
         $this->putJson("/api/v1/projects/{$this->project->id}/activities/{$this->dependent->id}/toggle-completion")

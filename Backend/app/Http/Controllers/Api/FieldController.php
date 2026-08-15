@@ -202,6 +202,15 @@ class FieldController extends \App\Http\Controllers\Controller
             'signature_url' => $signatureUrl,
             'signature_hash' => $signatureHash,
             'status' => 'pending',
+            // Reaching this line means the submission reached the server —
+            // that's what "synced" means. Was left null here, so
+            // DashboardController's pending_upload count (whereNull
+            // synced_at) counted every submission an agent had EVER made,
+            // forever, including ones long since validated — the mobile
+            // sync widget never went back down no matter how much actually
+            // synced, because this, the only endpoint the app really
+            // submits through, never marked anything as synced.
+            'synced_at' => now(),
         ])->refresh();
 
         // Closing the linked activity out happens once the anti-fraud check
@@ -266,9 +275,20 @@ class FieldController extends \App\Http\Controllers\Controller
         }
 
         $submissions = $query
-            ->with(['agent', 'activity'])
+            ->with(['agent:id,name', 'activity:id,name'])
             ->orderBy('created_at', 'desc')
             ->paginate(20);
+
+        // This list only ever renders agent/activity/status/date per row
+        // (Frontend/app/pages/field/index.vue) — the full record, including
+        // the raw form-answer payload and the disk-hash-verified signature
+        // flag, is fetched separately via showSubmission() when a row is
+        // opened. Dropping them here avoids shipping potentially large
+        // data_json/photos_json blobs, and skips a synchronous sha256 file
+        // read per row, on every list page load.
+        $submissions->getCollection()->transform(
+            fn (FieldSubmission $s) => $s->setAppends([])->makeHidden(['data_json', 'photos_json', 'photo_hashes', 'ai_flags'])
+        );
 
         return response()->json([
             'data' => $submissions,
@@ -297,6 +317,13 @@ class FieldController extends \App\Http\Controllers\Controller
         }
 
         $submissions = $query->orderBy('created_at', 'desc')->paginate(20);
+
+        // Unlike getSubmissions() above, this list (field/review.vue) DOES
+        // render photo_urls/signature_display_url/signature_verified inline
+        // per row — no separate detail fetch happens for a flagged
+        // submission, so those appends must stay. Only the raw form-answer
+        // payload (never rendered on this screen) is dropped.
+        $submissions->getCollection()->transform(fn (FieldSubmission $s) => $s->makeHidden(['data_json']));
 
         return response()->json([
             'data' => $submissions,
@@ -620,7 +647,7 @@ class FieldController extends \App\Http\Controllers\Controller
         $user = $request->user();
 
         $submissions = $project->fieldForms()
-            ->with('submissions')
+            ->with(['submissions.agent:id,name', 'submissions.activity:id,name'])
             ->get()
             ->flatMap(fn($form) => $form->submissions)
             ->filter(fn($s) => $s->gps_lat && $s->gps_lng)

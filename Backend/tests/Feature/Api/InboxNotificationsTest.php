@@ -267,6 +267,14 @@ class InboxNotificationsTest extends TestCase
         $activity = Activity::factory()->create([
             'project_id' => $this->project->id,
             'responsible_id' => $this->agent->id,
+            // Explicit 'in_progress': the factory's default is random and a
+            // 'pending' starting point would make this update ALSO flip the
+            // status (see ActivityController::updateProgress() — a nonzero
+            // tick off 'pending' auto-advances it, by design), which is a
+            // real status change and legitimately does notify. Pinning the
+            // status isolates what this test actually checks: a small delta
+            // alone, with no status transition involved, stays silent.
+            'status' => 'in_progress',
             'progress' => 10,
         ]);
 

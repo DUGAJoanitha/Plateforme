@@ -48,6 +48,26 @@
         />
         <span class="text-xs" style="color:#8a9099">%</span>
       </div>
+
+      <!-- Statut explicite (en attente/en cours/terminée) — même enregistrement
+           Activity que la page projet, donc immédiatement visible là-bas
+           aussi. 'blocked' (bouton dédié ci-dessous, motif obligatoire) et
+           'awaiting_validation'/'cancelled' (système/manager uniquement) ne
+           sont volontairement pas dans cette liste. -->
+      <div v-if="item.source === 'activity' && !['blocked', 'awaiting_validation', 'cancelled'].includes(item.status)" class="flex items-center gap-2">
+        <label class="text-xs flex-shrink-0" style="color:#8a9099">Statut</label>
+        <select
+          class="input-field text-xs flex-1"
+          style="padding:4px 8px"
+          :value="item.status"
+          :disabled="busyKey === `${item.source}-${item.id}`"
+          @change="setActivityStatus(item, $event.target.value)"
+        >
+          <option value="pending">En attente</option>
+          <option value="in_progress">En cours</option>
+          <option value="completed">Terminée</option>
+        </select>
+      </div>
       <!-- L'assigné(e) fait évoluer le statut lui-même, sans passer par la
            page projet — signaler/lever un blocage au même titre que cocher
            "terminé" ci-dessus. -->
@@ -141,13 +161,31 @@ const updateActivityProgress = async (item, value) => {
   }
 }
 
-const blockActivity = async (item) => {
-  const reason = window.prompt('Motif du blocage :')
-  if (reason === null) return
-  if (!reason.trim()) {
-    alert('Merci de préciser le motif du blocage.')
-    return
+const setActivityStatus = async (item, status) => {
+  const key = `${item.source}-${item.id}`
+  busyKey.value = key
+  try {
+    await apiFetch(`/v1/projects/${item.project_id}/activities/${item.id}/status`, {
+      method: 'PUT',
+      body: { status },
+    })
+    emit('changed')
+  } catch (error) {
+    alert(error?.data?.message || 'Impossible de mettre à jour le statut.')
+  } finally {
+    busyKey.value = null
   }
+}
+
+const blockActivity = async (item) => {
+  const reason = await usePrompt().prompt({
+    title: 'Signaler un blocage',
+    description: `Motif du blocage pour "${item.title}"`,
+    placeholder: 'ex : en attente de matériel...',
+    confirmLabel: 'Signaler',
+    required: true,
+  })
+  if (reason === null) return
   const key = `${item.source}-${item.id}`
   busyKey.value = key
   try {

@@ -31,6 +31,11 @@ class GoalController extends \App\Http\Controllers\Controller
         // to their parent Goal.
         'activities:id,project_id,goal_id,name,status,progress,start_date,end_date,responsible_id',
         'activities.responsible:id,name',
+        // Was previously missing here, forcing the frontend to run a second
+        // request (GET .../activities) just to backfill assignees onto
+        // these same nested activities and reconcile the two responses
+        // (Frontend/app/pages/projects/[id].vue loadGoals()/loadActivities()).
+        'activities.assignees:id,name,role',
         // Partie 1 of the activity-tracking additions: the project page's
         // activity card shows the automatic closure report (type='closure')
         // once completed — only ever one row of that type per activity (see

@@ -325,11 +325,16 @@ const onTrackCounts = computed(() => {
 // ── Performance & Impact (catégorie 3) ─────────────────────────────────
 const performanceKpis = ref({})
 const loadPerformanceKpis = async () => {
+  const projectId = selectedProjectId.value
   try {
-    const res = await apiFetch(`/v1/projects/${selectedProjectId.value}/performance-kpis`)
+    const res = await apiFetch(`/v1/projects/${projectId}/performance-kpis`)
+    // A slow, still in-flight request for a project the user has since
+    // switched away from must not overwrite the newly selected project's
+    // data (see the identical fix/comment in risks.vue).
+    if (selectedProjectId.value !== projectId) return
     performanceKpis.value = res.data || {}
   } catch {
-    performanceKpis.value = {}
+    if (selectedProjectId.value === projectId) performanceKpis.value = {}
   }
 }
 const impactBreakdown = computed(() => [
@@ -343,19 +348,22 @@ const impactBreakdown = computed(() => [
 const highlightKpiId = ref(null)
 
 const load = async () => {
-  if (!selectedProjectId.value) {
+  const projectId = selectedProjectId.value
+  if (!projectId) {
     kpis.value = []
     return
   }
   loading.value = true
   try {
-    const res = await apiFetch(`/v1/projects/${selectedProjectId.value}/kpis`)
+    const res = await apiFetch(`/v1/projects/${projectId}/kpis`)
+    if (selectedProjectId.value !== projectId) return
     kpis.value = res.data || []
   } catch {
-    kpis.value = []
+    if (selectedProjectId.value === projectId) kpis.value = []
   } finally {
-    loading.value = false
+    if (selectedProjectId.value === projectId) loading.value = false
   }
+  if (selectedProjectId.value !== projectId) return
 
   trendKpiId.value = kpis.value.some((k) => k.id === trendKpiId.value) ? trendKpiId.value : (kpis.value[0]?.id || null)
   await Promise.all([loadTrend(), loadPerformanceKpis()])

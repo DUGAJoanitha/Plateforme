@@ -213,10 +213,17 @@
           <div v-if="detailTarget.photo_urls?.length" class="mb-4">
             <p class="text-xs font-semibold mb-2" style="color:#16215a">Photos ({{ detailTarget.photo_urls.length }})</p>
             <div class="flex flex-wrap gap-2">
-              <a v-for="(url, i) in detailTarget.photo_urls" :key="i" :href="url" target="_blank" rel="noopener">
+              <button
+                v-for="(url, i) in detailTarget.photo_urls"
+                :key="i"
+                type="button"
+                class="p-0 border-0 bg-transparent cursor-pointer"
+                @click="lightboxIndex = i"
+              >
                 <img :src="url" class="w-24 h-24 object-cover rounded-lg" style="border:1px solid #e7e8ea" alt="Photo soumise" />
-              </a>
+              </button>
             </div>
+            <PhotoLightbox v-model="lightboxIndex" :images="detailTarget.photo_urls" />
           </div>
           <p v-else class="text-xs mb-4" style="color:#8a9099">Aucune photo soumise.</p>
 
@@ -292,13 +299,16 @@ const createForm = reactive({
   fields: [],
 })
 
-// Activities already assigned to a field agent (single responsible or the
-// multi-assignee pivot) — the only ones offered when creating a form, since
-// that link is what scopes the form to that agent's own list.
+// Activities actually assigned to a field agent (single responsible or the
+// multi-assignee pivot, role === 'field_agent') — the only ones offered when
+// creating a form, since that link is what scopes the form to that agent's
+// own list. An activity assigned to a coordinator/se_manager (e.g. "créer un
+// projet") is a management task, not fieldwork, and must not show up here.
+const isFieldAgent = (u) => u?.role === 'field_agent'
 const activities = ref([])
-const assignedActivities = computed(() => activities.value.filter(a => a.responsible || a.assignees?.length))
+const assignedActivities = computed(() => activities.value.filter(a => isFieldAgent(a.responsible) || (a.assignees || []).some(isFieldAgent)))
 const assigneeNames = (a) => {
-  const names = [a.responsible?.name, ...(a.assignees || []).map(u => u.name)].filter(Boolean)
+  const names = [a.responsible, ...(a.assignees || [])].filter(isFieldAgent).map(u => u.name)
   return [...new Set(names)].join(', ') || 'Non assignée'
 }
 
@@ -309,22 +319,28 @@ const kpis = ref([])
 const linkableKpis = computed(() => kpis.value.filter(k => k.type === 'project'))
 
 const loadActivitiesAndKpis = async () => {
-  if (!selectedProjectId.value) {
+  const projectId = selectedProjectId.value
+  if (!projectId) {
     activities.value = []
     kpis.value = []
     return
   }
   try {
-    const res = await apiFetch(`/v1/projects/${selectedProjectId.value}/activities`)
+    const res = await apiFetch(`/v1/projects/${projectId}/activities`)
+    // A slow, still in-flight request for a project the user has since
+    // switched away from must not overwrite the newly selected project's
+    // data (see the identical fix/comment in risks.vue/kpis.vue/finance.vue).
+    if (selectedProjectId.value !== projectId) return
     activities.value = res.data || []
   } catch {
-    activities.value = []
+    if (selectedProjectId.value === projectId) activities.value = []
   }
   try {
-    const res = await apiFetch(`/v1/projects/${selectedProjectId.value}/kpis`)
+    const res = await apiFetch(`/v1/projects/${projectId}/kpis`)
+    if (selectedProjectId.value !== projectId) return
     kpis.value = res.data || []
   } catch {
-    kpis.value = []
+    if (selectedProjectId.value === projectId) kpis.value = []
   }
 }
 
@@ -361,25 +377,29 @@ const formatDate = (v) => v ? new Date(v).toLocaleString('fr-FR') : ''
 const loadForms = async () => {
   submissions.value = []
   selectedFormId.value = null
-  if (!selectedProjectId.value) {
+  const projectId = selectedProjectId.value
+  if (!projectId) {
     forms.value = []
     return
   }
   loadingForms.value = true
   try {
-    const res = await apiFetch(`/v1/projects/${selectedProjectId.value}/field/forms`)
+    const res = await apiFetch(`/v1/projects/${projectId}/field/forms`)
+    if (selectedProjectId.value !== projectId) return
     forms.value = res.data || []
   } catch {
-    forms.value = []
+    if (selectedProjectId.value === projectId) forms.value = []
   } finally {
-    loadingForms.value = false
+    if (selectedProjectId.value === projectId) loadingForms.value = false
   }
+  if (selectedProjectId.value !== projectId) return
   await loadActivitiesAndKpis()
   try {
-    const mapRes = await apiFetch(`/v1/projects/${selectedProjectId.value}/field/map-data`)
+    const mapRes = await apiFetch(`/v1/projects/${projectId}/field/map-data`)
+    if (selectedProjectId.value !== projectId) return
     mapPoints.value = mapRes.data || []
   } catch {
-    mapPoints.value = []
+    if (selectedProjectId.value === projectId) mapPoints.value = []
   }
 }
 
@@ -482,6 +502,7 @@ const detailTarget = ref(null)
 const detailLoading = ref(false)
 const detailError = ref('')
 const detailActionLoading = ref(false)
+const lightboxIndex = ref(null)
 
 const openDetail = async (sub) => {
   detailTarget.value = null
@@ -500,6 +521,7 @@ const openDetail = async (sub) => {
 const closeDetail = () => {
   detailTarget.value = null
   detailError.value = ''
+  lightboxIndex.value = null
 }
 
 // Renders data_json against the form's schema_json so answers show their
@@ -546,7 +568,14 @@ const validateDetail = async () => {
 
 const rejectDetail = async () => {
   if (!detailTarget.value) return
-  const reason = prompt('Motif du rejet ?')
+  const reason = await usePrompt().prompt({
+    title: 'Rejeter cette soumission',
+    description: 'Le motif est communiqué à l\'agent terrain.',
+    placeholder: 'Motif du rejet...',
+    confirmLabel: 'Rejeter',
+    color: 'danger',
+    required: true,
+  })
   if (!reason) return
   detailActionLoading.value = true
   detailError.value = ''

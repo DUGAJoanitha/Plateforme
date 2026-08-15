@@ -73,6 +73,28 @@ class MyWorkTaskUpdateTest extends TestCase
         $this->assertDatabaseHas('activities', ['id' => $activity->id, 'progress' => 75]);
     }
 
+    /**
+     * Recording real progress on a still-"pending" activity is itself proof
+     * the work has started — the same "en cours"/0% contradiction as
+     * setStatus(), just entered through the progress field instead.
+     */
+    public function test_recording_progress_on_a_pending_activity_moves_it_to_in_progress(): void
+    {
+        $activity = Activity::factory()->create([
+            'project_id' => $this->project->id,
+            'responsible_id' => $this->fieldAgent->id,
+            'status' => 'pending',
+            'progress' => 0,
+        ]);
+
+        Sanctum::actingAs($this->fieldAgent, ['*']);
+
+        $this->putJson("/api/v1/projects/{$this->project->id}/activities/{$activity->id}/progress", ['progress' => 15])
+            ->assertStatus(200)
+            ->assertJsonPath('data.status', 'in_progress')
+            ->assertJsonPath('data.progress', 15);
+    }
+
     public function test_completing_an_activity_notifies_se_managers_of_the_organisation(): void
     {
         $seManager = User::factory()->create(['org_id' => $this->org->id, 'role' => 'se_manager']);

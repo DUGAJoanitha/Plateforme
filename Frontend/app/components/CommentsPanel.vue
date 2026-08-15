@@ -68,7 +68,12 @@ const post = async () => {
 }
 
 const remove = async (c) => {
-  if (!confirm('Supprimer ce commentaire ?')) return
+  const confirmed = await useConfirm().confirm({
+    title: 'Supprimer ce commentaire ?',
+    confirmLabel: 'Supprimer',
+    color: 'danger',
+  })
+  if (!confirmed) return
   await apiFetch(`/v1/comments/${c.id}`, { method: 'DELETE' })
   await load()
 }

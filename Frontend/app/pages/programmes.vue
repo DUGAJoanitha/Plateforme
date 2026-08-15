@@ -39,7 +39,7 @@
           <input v-model="form.name" class="input-field" placeholder="ex: Développement Rural Phase 1" />
         </div>
         <div>
-          <label class="block text-xs font-semibold text-on-surface mb-1.5">Description</label>
+          <label class="block text-xs font-semibold text-on-surface mb-1.5">Description (optionnel)</label>
           <textarea v-model="form.description" class="input-field" rows="2"></textarea>
         </div>
       </div>

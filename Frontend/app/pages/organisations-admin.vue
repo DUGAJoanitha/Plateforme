@@ -157,7 +157,12 @@ const save = async () => {
 }
 
 const remove = async (org) => {
-  if (!confirm(`Supprimer l'organisation "${org.name}" ?`)) return
+  const confirmed = await useConfirm().confirm({
+    title: `Supprimer l'organisation "${org.name}" ?`,
+    confirmLabel: 'Supprimer',
+    color: 'danger',
+  })
+  if (!confirmed) return
   await apiFetch(`/v1/organisations/${org.id}`, { method: 'DELETE' })
   await load()
 }

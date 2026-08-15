@@ -1,5 +1,5 @@
 <template>
-  <div>
+  <div ref="rootEl">
     <label v-if="label" class="block text-xs font-semibold text-on-surface mb-1.5">{{ label }}</label>
 
     <!-- Mono-sélection avec recherche (Plan §3.2 — responsable d'objectif). -->
@@ -59,15 +59,17 @@
         />
         <div v-if="open" class="user-select-dropdown card">
           <p v-if="!filtered.length" class="text-xs p-3" style="color:#8a9099">Aucun membre trouvé.</p>
-          <label
+          <button
             v-for="u in filtered"
             :key="u.id"
-            class="flex items-center gap-2 px-3 py-2 text-xs cursor-pointer hover:bg-brand-tinted transition-colors"
+            type="button"
+            class="w-full flex items-center gap-2 px-3 py-2 text-xs hover:bg-brand-tinted transition-colors"
+            @mousedown.prevent="toggle(u.id)"
           >
-            <input type="checkbox" :checked="isSelected(u.id)" class="accent-brand" @change="toggle(u.id)" />
-            <span class="flex-1">{{ u.name }}</span>
+            <input type="checkbox" :checked="isSelected(u.id)" class="accent-brand pointer-events-none" tabindex="-1" />
+            <span class="flex-1 text-left">{{ u.name }}</span>
             <span v-if="u.role" class="font-mono-label text-[10px] uppercase" style="color:#8a9099">{{ u.role }}</span>
-          </label>
+          </button>
         </div>
       </div>
     </template>
@@ -96,16 +98,24 @@ const emit = defineEmits(['update:modelValue'])
 
 const search = ref('')
 const open = ref(false)
+const rootEl = ref(null)
 
 const close = () => {
   open.value = false
   search.value = ''
 }
+// Only close on a click that actually lands outside this component — a bare
+// document listener with no containment check was closing the dropdown on
+// every click inside it too (row selection, scrollbar), including on the
+// multi-select rows below before they switched to @mousedown.prevent.
+const onDocumentClick = (event) => {
+  if (rootEl.value && !rootEl.value.contains(event.target)) close()
+}
 onMounted(() => {
-  document.addEventListener('click', close)
+  document.addEventListener('click', onDocumentClick)
 })
 onBeforeUnmount(() => {
-  document.removeEventListener('click', close)
+  document.removeEventListener('click', onDocumentClick)
 })
 
 const selectedIds = computed(() =>

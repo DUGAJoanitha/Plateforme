@@ -823,9 +823,13 @@ class _DashboardScreenState extends State<DashboardScreen>
     return '${date.day}/${date.month}/${date.year}';
   }
 
+  // Only ever renders the agent's OWN "Dernières soumissions" — from their
+  // side, 'pending' means "I already sent it, someone else needs to review
+  // it now", not "not yet done". "En attente" read as if the submission
+  // itself hadn't gone through.
   String _submissionLabel(String? status) {
     const labels = {
-      'pending': 'En attente',
+      'pending': 'Soumis',
       'synced': 'Synchronisée',
       'validated': 'Validée',
       'rejected': 'Rejetée',

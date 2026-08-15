@@ -30,13 +30,19 @@
       </div>
     </div>
 
+    <!-- min-w-0 on every item: CSS Grid tracks, like flex items, default to
+         min-width:auto — without this, a track refuses to shrink below its
+         content's own intrinsic width, which is what let a long notification
+         line or project name silently force this row wider than the page
+         at the lg: breakpoint (grid-cols-1 below it hides the issue by
+         stacking everything full-width instead). -->
     <div class="grid grid-cols-1 lg:grid-cols-[1.3fr_0.9fr_1.1fr] gap-6">
-      <div class="card">
+      <div class="card min-w-0">
         <h2 class="font-display font-medium text-sm mb-4" style="color:#16215a">Top 3 KPI critiques</h2>
         <KpiPerformanceList :items="data.critical_kpis" empty-text="Aucun KPI enregistré." />
       </div>
 
-      <div class="card">
+      <div class="card min-w-0">
         <h2 class="font-display font-medium text-sm mb-3" style="color:#16215a">Notifications récentes</h2>
         <div v-if="!data.notifications.length" class="text-xs" style="color:#8a9099">Aucune notification.</div>
         <div v-else class="notif-list">

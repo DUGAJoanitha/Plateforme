@@ -66,8 +66,13 @@ class ProjectTest extends TestCase
             'name' => 'Water Project 2025',
             'description' => 'Provide clean water',
             'budget_total' => 50000,
-            'start_date' => '2025-06-01',
-            'end_date' => '2026-06-01',
+            // Antidated start_date (Plan §1.1) deliberately kept in the
+            // past here to exercise that exact allowance; end_date is
+            // relative to now() rather than hardcoded, since it must be
+            // >= today and a fixed past-looking literal goes stale by
+            // definition as time passes.
+            'start_date' => now()->subYear()->toDateString(),
+            'end_date' => now()->addYear()->toDateString(),
         ]);
 
         $response->assertStatus(201)

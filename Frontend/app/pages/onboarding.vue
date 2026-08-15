@@ -6,7 +6,7 @@
           <img src="/logo.jpg" alt="NEXOVA" class="w-full h-full rounded-2xl" />
         </div>
         <h1 class="text-xl md:text-2xl font-bold text-on-surface" style="text-wrap: balance;">
-          Bonjour {{ firstName }} 👋
+          Bonjour {{ firstName }}
         </h1>
         <p class="text-sm text-on-surface-variant mt-1">À quoi allez-vous utiliser la plateforme ?</p>
       </div>

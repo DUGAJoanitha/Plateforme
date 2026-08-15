@@ -41,13 +41,22 @@
     <div class="grid grid-cols-1 md:grid-cols-4 gap-6">
       <div class="card flex flex-col justify-between h-32">
         <div class="flex items-start justify-between">
-          <span class="font-mono-label text-xs" style="color:#8a9099">BUDGET TOTAL</span>
+          <span class="font-mono-label text-xs" style="color:#8a9099">ALLOUÉ (LIGNES)</span>
           <span class="stat-icon-chip" style="background:rgba(22,33,90,0.08);color:#16215a"><LucideIcon name="Landmark" class="w-4 h-4" /></span>
         </div>
         <div>
           <div class="font-display text-3xl font-bold" style="color:#16215a">{{ formatMoney(summary.total_budget) }}</div>
-          <p v-if="selectedProjectId" class="text-xs mt-1 flex items-center gap-1" style="color:#2e7d32">
-            <LucideIcon name="TrendingUp" class="w-3.5 h-3.5" /> Allocation active sur ce projet
+          <!-- Le budget défini à la création du projet (l'enveloppe globale)
+               est un nombre distinct de la somme des lignes budgétaires
+               ci-dessus tant que celles-ci n'ont pas été créées — sans ce
+               rappel, l'enveloppe saisie à la création semblait avoir
+               disparu dès qu'on arrivait sur cette page. -->
+          <p v-if="summary.project_budget_envelope > 0" class="text-xs mt-1 flex items-center gap-1" :style="summary.total_budget < summary.project_budget_envelope ? 'color:#c98a2c' : 'color:#2e7d32'">
+            <LucideIcon :name="summary.total_budget < summary.project_budget_envelope ? 'AlertTriangle' : 'CheckCircle2'" class="w-3.5 h-3.5" />
+            sur {{ formatMoney(summary.project_budget_envelope) }} prévus au projet
+          </p>
+          <p v-else-if="selectedProjectId" class="text-xs mt-1 flex items-center gap-1" style="color:#8a9099">
+            Aucune enveloppe globale définie pour ce projet
           </p>
         </div>
       </div>
@@ -990,15 +999,17 @@ const monthlySpentData = computed(() => monthlySeries.value.map((t) => t.monthly
 const cumulativeConsumptionData = computed(() => monthlySeries.value.map((t) => t.cumulative_consumption_percentage))
 
 const loadMonthlySeries = async () => {
-  if (!selectedProjectId.value) {
+  const projectId = selectedProjectId.value
+  if (!projectId) {
     monthlySeries.value = []
     return
   }
   try {
-    const res = await apiFetch(`/v1/projects/${selectedProjectId.value}/finance/monthly-series`)
+    const res = await apiFetch(`/v1/projects/${projectId}/finance/monthly-series`)
+    if (selectedProjectId.value !== projectId) return
     monthlySeries.value = res.data || []
   } catch {
-    monthlySeries.value = []
+    if (selectedProjectId.value === projectId) monthlySeries.value = []
   }
 }
 
@@ -1006,7 +1017,8 @@ const load = async () => {
   typeRequiredMessage.value = ''
   forecast.value = null
   forecastError.value = ''
-  if (!selectedProjectId.value) {
+  const projectId = selectedProjectId.value
+  if (!projectId) {
     budgets.value = []
     return
   }
@@ -1017,9 +1029,17 @@ const load = async () => {
   // discard summaryRes too, even though it resolved fine — leaving every
   // stat card at 0 for the one role /finance/summary exists to serve.
   const [budgetsResult, summaryResult] = await Promise.allSettled([
-    isPartner.value ? Promise.resolve({ data: [] }) : apiFetch(`/v1/projects/${selectedProjectId.value}/finance/budgets`),
-    apiFetch(`/v1/projects/${selectedProjectId.value}/finance/summary`),
+    isPartner.value ? Promise.resolve({ data: [] }) : apiFetch(`/v1/projects/${projectId}/finance/budgets`),
+    apiFetch(`/v1/projects/${projectId}/finance/summary`),
   ])
+  // The user may have switched projects while these requests were in
+  // flight — this page fires a dozen+ project-scoped requests on load, and
+  // the dev server alone can take many seconds to clear them. A stale
+  // response landing after the switch must not overwrite the newly
+  // selected project's data (it silently corrupted expense submission:
+  // openExpenseForm() defaults budget_line_id to budgets.value[0], so a
+  // stale budgets list pointed a new expense at the WRONG project's line).
+  if (selectedProjectId.value !== projectId) return
   budgets.value = budgetsResult.status === 'fulfilled' ? (budgetsResult.value.data || []) : []
   if (summaryResult.status === 'fulfilled') {
     summary.value = summaryResult.value.summary || {}
@@ -1035,92 +1055,104 @@ const load = async () => {
 // Plan §B.5 — TEF/TEB/burn rate/IPC.
 const indicators = ref(null)
 const loadIndicators = async () => {
-  if (!selectedProjectId.value) {
+  const projectId = selectedProjectId.value
+  if (!projectId) {
     indicators.value = null
     return
   }
   try {
-    const res = await apiFetch(`/v1/projects/${selectedProjectId.value}/finance/indicators`)
+    const res = await apiFetch(`/v1/projects/${projectId}/finance/indicators`)
+    if (selectedProjectId.value !== projectId) return
     indicators.value = res.data || null
   } catch {
-    indicators.value = null
+    if (selectedProjectId.value === projectId) indicators.value = null
   }
 }
 
 // Plan §B.6 — plan de financement (bailleurs + tranches).
 const funders = ref([])
 const loadFunders = async () => {
-  if (!selectedProjectId.value) {
+  const projectId = selectedProjectId.value
+  if (!projectId) {
     funders.value = []
     return
   }
   try {
-    const res = await apiFetch(`/v1/projects/${selectedProjectId.value}/funders`)
+    const res = await apiFetch(`/v1/projects/${projectId}/funders`)
+    if (selectedProjectId.value !== projectId) return
     funders.value = res.data || []
   } catch {
-    funders.value = []
+    if (selectedProjectId.value === projectId) funders.value = []
   }
 }
 
 // Plan §B.8 — journaux de trésorerie (caisse/banque) du projet.
 const journals = ref([])
 const loadJournals = async () => {
-  if (!selectedProjectId.value) {
+  const projectId = selectedProjectId.value
+  if (!projectId) {
     journals.value = []
     return
   }
   try {
-    const res = await apiFetch(`/v1/projects/${selectedProjectId.value}/treasury-journals`)
+    const res = await apiFetch(`/v1/projects/${projectId}/treasury-journals`)
+    if (selectedProjectId.value !== projectId) return
     journals.value = res.data || []
   } catch {
-    journals.value = []
+    if (selectedProjectId.value === projectId) journals.value = []
   }
 }
 
 // Plan §6.1 — activités du projet pour le picker optionnel de la dépense.
 const loadActivities = async () => {
-  if (!selectedProjectId.value) {
+  const projectId = selectedProjectId.value
+  if (!projectId) {
     activities.value = []
     return
   }
   try {
-    const res = await apiFetch(`/v1/projects/${selectedProjectId.value}/activities`)
+    const res = await apiFetch(`/v1/projects/${projectId}/activities`)
+    if (selectedProjectId.value !== projectId) return
     activities.value = res.data || []
   } catch {
-    activities.value = []
+    if (selectedProjectId.value === projectId) activities.value = []
   }
 }
 
 // Plan §6.3 — liste des demandes de réallocation (gestionnaires uniquement).
 const loadReallocations = async () => {
-  if (!selectedProjectId.value || isPartner.value || !canManageBudgetLines.value) {
+  const projectId = selectedProjectId.value
+  if (!projectId || isPartner.value || !canManageBudgetLines.value) {
     reallocations.value = []
     return
   }
   loadingReallocations.value = true
   try {
-    const res = await apiFetch(`/v1/projects/${selectedProjectId.value}/finance/reallocations`)
+    const res = await apiFetch(`/v1/projects/${projectId}/finance/reallocations`)
+    if (selectedProjectId.value !== projectId) return
     reallocations.value = res.data || []
   } catch {
-    reallocations.value = []
+    if (selectedProjectId.value === projectId) reallocations.value = []
   } finally {
-    loadingReallocations.value = false
+    if (selectedProjectId.value === projectId) loadingReallocations.value = false
   }
 }
 
 const loadSuggestions = async () => {
-  if (!selectedProjectId.value) {
+  const projectId = selectedProjectId.value
+  if (!projectId) {
     suggestions.value = []
     return
   }
   loadingSuggestions.value = true
   try {
-    const res = await apiFetch(`/v1/projects/${selectedProjectId.value}/finance/suggestions`)
+    const res = await apiFetch(`/v1/projects/${projectId}/finance/suggestions`)
+    if (selectedProjectId.value !== projectId) return
     suggestions.value = res.data || []
   } catch {
-    suggestions.value = []
+    if (selectedProjectId.value === projectId) suggestions.value = []
   } finally {
-    loadingSuggestions.value = false
+    if (selectedProjectId.value === projectId) loadingSuggestions.value = false
   }
 }
 
@@ -1289,7 +1321,12 @@ const submitReallocation = async () => {
 
 const decideReallocation = async (req, action) => {
   const verb = action === 'approve' ? 'approuver' : 'rejeter'
-  if (!confirm(`${verb === 'approuver' ? 'Approuver' : 'Rejeter'} la réallocation de ${formatMoney(req.amount)} ?`)) return
+  const confirmed = await useConfirm().confirm({
+    title: `${verb === 'approuver' ? 'Approuver' : 'Rejeter'} la réallocation de ${formatMoney(req.amount)} ?`,
+    confirmLabel: verb === 'approuver' ? 'Approuver' : 'Rejeter',
+    color: verb === 'approuver' ? 'neutral' : 'danger',
+  })
+  if (!confirmed) return
   actingOnReallocation.value = req.id
   try {
     await apiFetch(`/v1/projects/${selectedProjectId.value}/finance/reallocations/${req.id}`, {
@@ -1342,7 +1379,12 @@ const addFunder = async () => {
 }
 
 const removeFunder = async (pf) => {
-  if (!confirm(`Retirer ${pf.funder?.name} du plan de financement de ce projet ?`)) return
+  const confirmed = await useConfirm().confirm({
+    title: `Retirer ${pf.funder?.name} du plan de financement de ce projet ?`,
+    confirmLabel: 'Retirer',
+    color: 'danger',
+  })
+  if (!confirmed) return
   try {
     await apiFetch(`/v1/projects/${selectedProjectId.value}/funders/${pf.id}`, { method: 'DELETE' })
     await loadFunders()
@@ -1447,7 +1489,12 @@ const addJournal = async () => {
 }
 
 const removeJournal = async (journal) => {
-  if (!confirm(`Supprimer le journal "${journal.name}" ?`)) return
+  const confirmed = await useConfirm().confirm({
+    title: `Supprimer le journal "${journal.name}" ?`,
+    confirmLabel: 'Supprimer',
+    color: 'danger',
+  })
+  if (!confirmed) return
   try {
     await apiFetch(`/v1/projects/${selectedProjectId.value}/treasury-journals/${journal.id}`, { method: 'DELETE' })
     await loadJournals()

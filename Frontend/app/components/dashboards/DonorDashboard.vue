@@ -11,9 +11,9 @@
       <div v-if="!data.projects.length" class="text-xs" style="color:#8a9099">Aucun projet.</div>
       <div v-else class="grid grid-cols-1 lg:grid-cols-2 gap-4">
         <div v-for="p in data.projects" :key="p.id" class="p-4 rounded-lg" style="background:#ffffff;border:1px solid #e7e8ea">
-          <div class="flex items-center justify-between mb-2">
-            <p class="text-sm font-semibold truncate" style="color:#16215a">{{ p.name }}</p>
-            <span class="font-mono-label text-xs font-bold" style="color:#16215a">{{ p.progress }}%</span>
+          <div class="flex items-center justify-between gap-2 mb-2">
+            <p class="text-sm font-semibold truncate min-w-0" style="color:#16215a">{{ p.name }}</p>
+            <span class="font-mono-label text-xs font-bold flex-shrink-0" style="color:#16215a">{{ p.progress }}%</span>
           </div>
           <div class="progress-track h-1.5 mb-3">
             <div class="progress-fill h-1.5" :style="`width:${p.progress}%`"></div>
@@ -54,7 +54,7 @@
             style="background:#ffffff"
             @click="download(r)"
           >
-            <span class="text-xs font-semibold truncate" style="color:#8a9099">{{ r.title }}</span>
+            <span class="text-xs font-semibold truncate min-w-0" style="color:#8a9099">{{ r.title }}</span>
             <LucideIcon name="FileText" class="w-3.5 h-3.5 flex-shrink-0" style="color:#16215a" />
           </button>
         </div>

@@ -51,6 +51,12 @@ dependencies:
   image_picker: ^1.1.2
   # GPS position capture for field submissions
   geolocator: ^13.0.1
+  # Interactive OpenStreetMap widget for displaying a submission's declared
+  # GPS position (pan/zoom, real map tiles) — replaces the old flat
+  # staticmap.openstreetmap.de image call, an unofficial/rate-limited
+  # third-party static-image service.
+  flutter_map: ^7.0.2
+  latlong2: ^0.9.1
   # Local IDs for queued offline field submissions
   uuid: ^4.5.1
   # Signature capture for field forms that require it (FieldForm.requires_signature)

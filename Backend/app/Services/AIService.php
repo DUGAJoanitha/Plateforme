@@ -1188,6 +1188,19 @@ TONE;
      * $history : tours précédents de la conversation, déjà nettoyés par
      * normalizeHistory() — voir chat()/contextualAnalyze().
      */
+    /**
+     * ->retry()'s $when callback: only 5xx (provider-side overload/outage,
+     * e.g. Gemini's "high demand" 503 — genuinely transient per its own
+     * error message) is worth another attempt. A 4xx (bad key, malformed
+     * request, quota) will fail identically every time, so retrying it only
+     * delays the fallback for no benefit.
+     */
+    private function retryOnServerErrorOnly(\Throwable $exception): bool
+    {
+        return $exception instanceof \Illuminate\Http\Client\RequestException
+            && $exception->response->serverError();
+    }
+
     private function callAI(string $systemPrompt, string $userMessage, int $maxTokens = 700, array $history = []): array
     {
         // A network-level failure (timeout, DNS, connection refused — as
@@ -1241,7 +1254,15 @@ TONE;
         $messages[] = ['role' => 'user', 'content' => $userMessage];
 
         $response = Http::withHeaders(['Authorization' => "Bearer {$this->apiKey}"])
-            ->timeout(30)
+            ->timeout(15)
+            // One retry only, short timeout per attempt: a heavy analysis
+            // prompt observed live to 503 consistently under provider load
+            // barely benefits from retrying at all, so the budget stays
+            // small enough that a sustained outage still fails fast into
+            // the rule-based fallback instead of leaving the user waiting
+            // (an earlier 3×30s attempt took ~60s to reach that same
+            // fallback — worse than not retrying).
+            ->retry(2, 400, $this->retryOnServerErrorOnly(...), throw: false)
             ->post('https://api.openai.com/v1/chat/completions', [
                 'model'    => $this->model,
                 'messages' => $messages,
@@ -1272,7 +1293,16 @@ TONE;
         }
         $contents[] = ['role' => 'user', 'parts' => [['text' => $userMessage]]];
 
-        $response = Http::timeout(30)
+        $response = Http::timeout(15)
+            // Gemini genuinely does return transient 503 "high demand"
+            // errors under normal load (observed live, not hypothetical),
+            // but a heavy analysis prompt observed live to 503 consistently
+            // barely benefits from retrying at all — one short retry catches
+            // a genuine one-off blip without turning a sustained overload
+            // into a ~60-90s hang before the user sees the (same) rule-based
+            // fallback. throw:false keeps the existing $response->failed()
+            // handling below as the single source of truth either way.
+            ->retry(2, 400, $this->retryOnServerErrorOnly(...), throw: false)
             ->post("https://generativelanguage.googleapis.com/v1beta/models/{$this->model}:generateContent?key={$this->apiKey}", [
                 'system_instruction' => [
                     'parts' => [['text' => $systemPrompt]],
