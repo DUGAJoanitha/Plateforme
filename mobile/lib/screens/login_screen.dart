@@ -7,6 +7,7 @@ import '../core/theme/app_theme.dart';
 import '../core/widgets/blob_background.dart';
 import '../core/widgets/nexova_logo.dart';
 import '../core/widgets/scale_button.dart';
+import 'change_password_screen.dart';
 import 'main_navigation.dart';
 import 'otp_screen.dart';
 
@@ -87,7 +88,9 @@ class _LoginScreenState extends State<LoginScreen>
       final result = await AuthService.instance.login(email, password);
       if (!mounted) return;
 
-      if (result.requires2fa) {
+      if (result.mustChangePassword) {
+        Navigator.of(context).push(MaterialPageRoute(builder: (_) => ChangePasswordScreen(temporaryPassword: password)));
+      } else if (result.requires2fa) {
         Navigator.of(context).push(MaterialPageRoute(builder: (_) => const OtpScreen()));
       } else {
         Navigator.of(context).pushAndRemoveUntil(

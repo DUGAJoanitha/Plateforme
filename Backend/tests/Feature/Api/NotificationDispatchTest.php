@@ -17,6 +17,9 @@ class NotificationDispatchTest extends TestCase
 
     private Project $project;
     private User $coordinator;
+    // ExpensePolicy::approve() now refuses self-approval — needs a second
+    // coordinator distinct from whoever submitted the expense.
+    private User $approvingCoordinator;
 
     protected function setUp(): void
     {
@@ -25,6 +28,7 @@ class NotificationDispatchTest extends TestCase
         $org = Organisation::factory()->create();
         $this->project = Project::factory()->create(['org_id' => $org->id]);
         $this->coordinator = User::factory()->create(['org_id' => $org->id, 'role' => 'coordinator']);
+        $this->approvingCoordinator = User::factory()->create(['org_id' => $org->id, 'role' => 'coordinator']);
     }
 
     public function test_critical_risk_creation_notifies_coordinator(): void
@@ -76,7 +80,14 @@ class NotificationDispatchTest extends TestCase
         $this->assertSame("/kpis?project={$this->project->id}&kpi={$kpi->id}", $notification->link);
     }
 
-    public function test_expense_over_threshold_notifies_coordinator_for_information_only(): void
+    /**
+     * 2-step workflow (ExpensePolicy): the coordinator always gets the
+     * primary, actionable "please approve this" notification, regardless of
+     * amount — the informational threshold instead decides whether the
+     * ACCOUNTANT gets an early heads-up before the expense even reaches
+     * their own step.
+     */
+    public function test_expense_over_threshold_notifies_accountant_for_information_only(): void
     {
         $accountant = User::factory()->create(['org_id' => $this->project->org_id, 'role' => 'accountant']);
         $seManager = User::factory()->create(['org_id' => $this->project->org_id, 'role' => 'se_manager']);
@@ -90,25 +101,30 @@ class NotificationDispatchTest extends TestCase
         $submit->assertStatus(201)->assertJsonPath('data.requires_coordinator_notification', true);
         $expenseId = $submit->json('data.id');
 
-        // The coordinator receives a courtesy "for information" notification...
-        $notification = \App\Models\Notification::where('user_id', $this->coordinator->id)->where('type', 'budget_alert')->first();
-        $this->assertNotNull($notification);
-        $this->assertSame("/finance?project={$this->project->id}&budget_line={$budget->id}", $notification->link);
+        // The coordinator gets the real, actionable "approve this" notification...
+        $coordinatorNotif = \App\Models\Notification::where('user_id', $this->coordinator->id)->where('type', 'budget_alert')->first();
+        $this->assertNotNull($coordinatorNotif);
+        $this->assertSame("/finance?project={$this->project->id}&budget_line={$budget->id}", $coordinatorNotif->link);
 
-        // ...but has zero validation authority over it, regardless of the amount.
-        Sanctum::actingAs($this->coordinator, ['*']);
+        // ...and, since it's over threshold, the accountant gets an early
+        // informational heads-up too, even before the coordinator has acted.
+        $accountantNotif = \App\Models\Notification::where('user_id', $accountant->id)->where('type', 'budget_alert')->first();
+        $this->assertNotNull($accountantNotif);
+
+        // The accountant still can't act on it before the coordinator approves.
+        Sanctum::actingAs($accountant, ['*']);
         $this->putJson("/api/v1/projects/{$this->project->id}/finance/expenses/{$expenseId}/validate")
             ->assertStatus(403);
-        $this->putJson("/api/v1/projects/{$this->project->id}/finance/expenses/{$expenseId}/reject", ['reason' => 'x'])
-            ->assertStatus(403);
 
-        // The accountant alone can validate it, threshold or not.
+        Sanctum::actingAs($this->coordinator, ['*']);
+        $this->putJson("/api/v1/projects/{$this->project->id}/finance/expenses/{$expenseId}/approve")->assertStatus(200);
+
         Sanctum::actingAs($accountant, ['*']);
         $this->putJson("/api/v1/projects/{$this->project->id}/finance/expenses/{$expenseId}/validate")
             ->assertStatus(200);
     }
 
-    public function test_small_expense_does_not_notify_coordinator(): void
+    public function test_small_expense_does_not_send_the_extra_accountant_heads_up(): void
     {
         $accountant = User::factory()->create(['org_id' => $this->project->org_id, 'role' => 'accountant']);
         $seManager = User::factory()->create(['org_id' => $this->project->org_id, 'role' => 'se_manager']);
@@ -122,10 +138,19 @@ class NotificationDispatchTest extends TestCase
         $submit->assertStatus(201)->assertJsonPath('data.requires_coordinator_notification', false);
         $expenseId = $submit->json('data.id');
 
+        // Below threshold: no extra heads-up for the accountant...
         $this->assertDatabaseMissing('notifications', [
+            'user_id' => $accountant->id,
+            'type' => 'budget_alert',
+        ]);
+        // ...but the coordinator still gets the normal "please approve" one — it's not threshold-gated.
+        $this->assertDatabaseHas('notifications', [
             'user_id' => $this->coordinator->id,
             'type' => 'budget_alert',
         ]);
+
+        Sanctum::actingAs($this->coordinator, ['*']);
+        $this->putJson("/api/v1/projects/{$this->project->id}/finance/expenses/{$expenseId}/approve")->assertStatus(200);
 
         Sanctum::actingAs($accountant, ['*']);
         $this->putJson("/api/v1/projects/{$this->project->id}/finance/expenses/{$expenseId}/validate")
@@ -163,6 +188,9 @@ class NotificationDispatchTest extends TestCase
             "/api/v1/projects/{$this->project->id}/finance/budgets/{$budget->id}/expenses",
             ['amount' => 1_200_000, 'description' => 'Supports imprimés']
         )->json('data.id');
+        Sanctum::actingAs($this->approvingCoordinator, ['*']);
+        $this->putJson("/api/v1/projects/{$this->project->id}/finance/expenses/{$expenseA}/approve")->assertStatus(200);
+        $this->putJson("/api/v1/projects/{$this->project->id}/finance/expenses/{$expenseB}/approve")->assertStatus(200);
 
         Sanctum::actingAs($accountant, ['*']);
         $this->putJson("/api/v1/projects/{$this->project->id}/finance/expenses/{$expenseA}/validate")->assertStatus(200);
@@ -215,10 +243,13 @@ class NotificationDispatchTest extends TestCase
 
     /**
      * Cahier des charges, exemple 2: une dépense de 700 000 FCFA nécessite
-     * automatiquement la validation du comptable (accepté ou rejeté) —
-     * aucun autre rôle, quel que soit le montant.
+     * automatiquement la validation du comptable (accepté ou rejeté) — mais
+     * seulement APRÈS l'approbation d'opportunité du coordinateur (2-step
+     * workflow) ; aucun autre rôle ne peut effectuer le paiement final,
+     * quel que soit le montant, pas même le coordinateur qui a approuvé
+     * l'opportunité un instant plus tôt.
      */
-    public function test_a_700000_expense_can_only_be_validated_or_rejected_by_the_accountant(): void
+    public function test_a_700000_expense_can_only_be_paid_by_the_accountant_after_coordinator_approval(): void
     {
         $accountant = User::factory()->create(['org_id' => $this->project->org_id, 'role' => 'accountant']);
         $budget = BudgetLine::factory()->create(['project_id' => $this->project->id, 'allocated' => 5_000_000, 'spent' => 0]);
@@ -231,7 +262,17 @@ class NotificationDispatchTest extends TestCase
 
         $this->assertDatabaseHas('expenses', ['id' => $expenseId, 'status' => 'pending']);
 
-        // The coordinator who submitted it has no validation authority at all.
+        // The accountant can't pay before the coordinator's opportunity approval.
+        Sanctum::actingAs($accountant, ['*']);
+        $this->putJson("/api/v1/projects/{$this->project->id}/finance/expenses/{$expenseId}/validate")->assertStatus(403);
+
+        // A different coordinator approves the opportunity (self-approval is
+        // refused — ExpensePolicy::approve())...
+        Sanctum::actingAs($this->approvingCoordinator, ['*']);
+        $this->putJson("/api/v1/projects/{$this->project->id}/finance/expenses/{$expenseId}/approve")
+            ->assertStatus(200)
+            ->assertJsonPath('data.status', 'coordinator_approved');
+        // ...but still has no payment authority themselves.
         $this->putJson("/api/v1/projects/{$this->project->id}/finance/expenses/{$expenseId}/validate")->assertStatus(403);
 
         Sanctum::actingAs($accountant, ['*']);

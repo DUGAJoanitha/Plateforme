@@ -97,4 +97,21 @@ class Organisation extends Model
             ? (float) $rule->threshold_amount
             : (float) self::DEFAULT_VALIDATION_THRESHOLD;
     }
+
+    /**
+     * Plan §H — a second, higher informational threshold: crossing it
+     * notifies super_admin (the org's "direction") in addition to the
+     * accountant's own courtesy heads-up above. Null when no rule exists,
+     * the rule is inactive, or the org never set one — deliberately opt-in,
+     * unlike threshold_amount which always has a default. Never a new
+     * approval step, never touches ExpensePolicy.
+     */
+    public function getExpenseDirectorAlertThreshold(): ?float
+    {
+        $rule = $this->validationRule;
+
+        return $rule && $rule->active && $rule->director_alert_threshold !== null
+            ? (float) $rule->director_alert_threshold
+            : null;
+    }
 }

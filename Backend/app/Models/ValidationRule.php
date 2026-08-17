@@ -20,11 +20,16 @@ class ValidationRule extends Model
     protected $fillable = [
         'organisation_id',
         'threshold_amount',
+        // Plan §H — second, higher informational threshold: notifies
+        // super_admin (direction) in addition to threshold_amount's
+        // accountant heads-up. Null = disabled for this org.
+        'director_alert_threshold',
         'active',
     ];
 
     protected $casts = [
         'threshold_amount' => 'decimal:2',
+        'director_alert_threshold' => 'decimal:2',
         'active' => 'boolean',
     ];
 

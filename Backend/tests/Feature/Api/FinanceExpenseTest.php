@@ -18,6 +18,10 @@ class FinanceExpenseTest extends TestCase
     private Project $project;
     private BudgetLine $budget;
     private User $coordinator;
+    // ExpensePolicy::approve() now refuses self-approval — a coordinator who
+    // submitted an expense can no longer be the one who approves it — so
+    // tests need a second coordinator to actually reach the 200 path.
+    private User $approvingCoordinator;
 
     protected function setUp(): void
     {
@@ -27,6 +31,7 @@ class FinanceExpenseTest extends TestCase
         $this->project = Project::factory()->create(['org_id' => $org->id]);
         $this->budget = BudgetLine::factory()->create(['project_id' => $this->project->id, 'allocated' => 100000, 'spent' => 0]);
         $this->coordinator = User::factory()->create(['org_id' => $org->id, 'role' => 'coordinator']);
+        $this->approvingCoordinator = User::factory()->create(['org_id' => $org->id, 'role' => 'coordinator']);
     }
 
     /** Submits an expense as the coordinator (the accountant never submits — see ExpensePolicy::create) and returns its id. */
@@ -39,6 +44,13 @@ class FinanceExpenseTest extends TestCase
         );
 
         return $submit->json('data.id');
+    }
+
+    /** Approves the opportunity step as a different coordinator (step 1 of 2 — see ExpensePolicy::approve). */
+    private function approveAsCoordinator(int $expenseId): void
+    {
+        Sanctum::actingAs($this->approvingCoordinator, ['*']);
+        $this->putJson("/api/v1/projects/{$this->project->id}/finance/expenses/{$expenseId}/approve")->assertStatus(200);
     }
 
     public function test_accountant_cannot_submit_expense(): void
@@ -81,6 +93,7 @@ class FinanceExpenseTest extends TestCase
     public function test_accountant_can_validate_expense_and_budget_spent_updates(): void
     {
         $expenseId = $this->submitExpenseAsCoordinator();
+        $this->approveAsCoordinator($expenseId);
 
         $accountant = User::factory()->create(['org_id' => $this->project->org_id, 'role' => 'accountant']);
         Sanctum::actingAs($accountant, ['*']);
@@ -92,9 +105,22 @@ class FinanceExpenseTest extends TestCase
         $this->assertDatabaseHas('budget_lines', ['id' => $this->budget->id, 'spent' => 5000]);
     }
 
+    public function test_coordinator_can_reject_expense_from_pending(): void
+    {
+        $expenseId = $this->submitExpenseAsCoordinator();
+
+        // Must be a coordinator OTHER than the submitter — same self-approval
+        // guard applies to reject() (ExpensePolicy::reject()).
+        Sanctum::actingAs($this->approvingCoordinator, ['*']);
+        $this->putJson("/api/v1/projects/{$this->project->id}/finance/expenses/{$expenseId}/reject", ['reason' => 'Hors planning'])
+            ->assertStatus(200)
+            ->assertJsonPath('data.status', 'rejected');
+    }
+
     public function test_accountant_can_reject_expense_with_reason(): void
     {
         $expenseId = $this->submitExpenseAsCoordinator();
+        $this->approveAsCoordinator($expenseId);
 
         $accountant = User::factory()->create(['org_id' => $this->project->org_id, 'role' => 'accountant']);
         Sanctum::actingAs($accountant, ['*']);
@@ -104,9 +130,21 @@ class FinanceExpenseTest extends TestCase
             ->assertJsonPath('data.status', 'rejected');
     }
 
+    public function test_accountant_cannot_reject_expense_still_pending_coordinator_approval(): void
+    {
+        $expenseId = $this->submitExpenseAsCoordinator();
+
+        $accountant = User::factory()->create(['org_id' => $this->project->org_id, 'role' => 'accountant']);
+        Sanctum::actingAs($accountant, ['*']);
+
+        $this->putJson("/api/v1/projects/{$this->project->id}/finance/expenses/{$expenseId}/reject", ['reason' => 'x'])
+            ->assertStatus(403);
+    }
+
     public function test_reject_requires_a_reason(): void
     {
         $expenseId = $this->submitExpenseAsCoordinator();
+        $this->approveAsCoordinator($expenseId);
 
         $accountant = User::factory()->create(['org_id' => $this->project->org_id, 'role' => 'accountant']);
         Sanctum::actingAs($accountant, ['*']);
@@ -164,6 +202,7 @@ class FinanceExpenseTest extends TestCase
     public function test_expense_without_proof_can_still_be_validated_successfully(): void
     {
         $expenseId = $this->submitExpenseAsCoordinator();
+        $this->approveAsCoordinator($expenseId);
 
         $accountant = User::factory()->create(['org_id' => $this->project->org_id, 'role' => 'accountant']);
         Sanctum::actingAs($accountant, ['*']);
@@ -180,6 +219,7 @@ class FinanceExpenseTest extends TestCase
     public function test_can_list_expenses_filtered_by_status(): void
     {
         $expenseId = $this->submitExpenseAsCoordinator();
+        $this->approveAsCoordinator($expenseId);
 
         $accountant = User::factory()->create(['org_id' => $this->project->org_id, 'role' => 'accountant']);
         Sanctum::actingAs($accountant, ['*']);
@@ -208,6 +248,7 @@ class FinanceExpenseTest extends TestCase
     {
         $pendingId = $this->submitExpenseAsCoordinator(['amount' => 3000, 'description' => 'Carburant']);
         $validatedId = $this->submitExpenseAsCoordinator(['amount' => 2000, 'description' => 'Hébergement']);
+        $this->approveAsCoordinator($validatedId);
 
         $accountant = User::factory()->create(['org_id' => $this->project->org_id, 'role' => 'accountant']);
         Sanctum::actingAs($accountant, ['*']);
@@ -239,6 +280,7 @@ class FinanceExpenseTest extends TestCase
         \App\Models\Activity::factory()->create(['project_id' => $this->project->id, 'goal_id' => $goal->id, 'status' => 'in_progress']);
 
         $expenseId = $this->submitExpenseAsCoordinator(['amount' => 40000, 'description' => 'Matériel']);
+        $this->approveAsCoordinator($expenseId);
         $accountant = User::factory()->create(['org_id' => $this->project->org_id, 'role' => 'accountant']);
         Sanctum::actingAs($accountant, ['*']);
         $this->putJson("/api/v1/projects/{$this->project->id}/finance/expenses/{$expenseId}/validate")->assertStatus(200);
@@ -276,6 +318,7 @@ class FinanceExpenseTest extends TestCase
         $this->assertDatabaseHas('expenses', [
             'id' => $expenseId, 'currency' => null, 'exchange_rate' => '1.000000', 'amount_in_reference_currency' => '5000.00',
         ]);
+        $this->approveAsCoordinator($expenseId);
 
         $accountant = User::factory()->create(['org_id' => $this->project->org_id, 'role' => 'accountant']);
         Sanctum::actingAs($accountant, ['*']);
@@ -304,6 +347,7 @@ class FinanceExpenseTest extends TestCase
     public function test_validating_a_foreign_currency_expense_requires_an_exchange_rate(): void
     {
         $expenseId = $this->submitExpenseAsCoordinator(['amount' => 1000, 'currency' => 'EUR']);
+        $this->approveAsCoordinator($expenseId);
 
         $accountant = User::factory()->create(['org_id' => $this->project->org_id, 'role' => 'accountant']);
         Sanctum::actingAs($accountant, ['*']);
@@ -324,5 +368,118 @@ class FinanceExpenseTest extends TestCase
         Sanctum::actingAs($this->coordinator, ['*']);
         $this->putJson("/api/v1/projects/{$this->project->id}/finance/expenses/{$expenseId}/validate", ['exchange_rate' => 655.957])
             ->assertStatus(403);
+    }
+
+    // ── 2-step approval workflow (coordinator opportunity -> accountant payment) ──
+
+    public function test_coordinator_can_approve_a_pending_expense(): void
+    {
+        $expenseId = $this->submitExpenseAsCoordinator();
+
+        // Must be a coordinator OTHER than the submitter — self-approval is
+        // refused (ExpensePolicy::approve()).
+        Sanctum::actingAs($this->approvingCoordinator, ['*']);
+        $this->putJson("/api/v1/projects/{$this->project->id}/finance/expenses/{$expenseId}/approve")
+            ->assertStatus(200)
+            ->assertJsonPath('data.status', 'coordinator_approved');
+
+        $this->assertDatabaseHas('expenses', ['id' => $expenseId, 'status' => 'coordinator_approved', 'coordinator_approved_by' => $this->approvingCoordinator->id]);
+    }
+
+    public function test_coordinator_cannot_approve_their_own_submitted_expense(): void
+    {
+        $expenseId = $this->submitExpenseAsCoordinator();
+
+        Sanctum::actingAs($this->coordinator, ['*']);
+        $this->putJson("/api/v1/projects/{$this->project->id}/finance/expenses/{$expenseId}/approve")
+            ->assertStatus(403)
+            ->assertJsonPath('message', "Vous avez soumis cette dépense vous-même — un autre coordinateur doit valider son opportunité.");
+
+        $this->assertDatabaseHas('expenses', ['id' => $expenseId, 'status' => 'pending']);
+    }
+
+    public function test_coordinator_cannot_reject_their_own_submitted_expense(): void
+    {
+        $expenseId = $this->submitExpenseAsCoordinator();
+
+        Sanctum::actingAs($this->coordinator, ['*']);
+        $this->putJson("/api/v1/projects/{$this->project->id}/finance/expenses/{$expenseId}/reject", ['reason' => 'x'])
+            ->assertStatus(403)
+            ->assertJsonPath('message', "Vous avez soumis cette dépense vous-même — un autre coordinateur doit statuer sur son opportunité.");
+    }
+
+    public function test_accountant_cannot_validate_before_coordinator_approval(): void
+    {
+        $expenseId = $this->submitExpenseAsCoordinator();
+
+        $accountant = User::factory()->create(['org_id' => $this->project->org_id, 'role' => 'accountant']);
+        Sanctum::actingAs($accountant, ['*']);
+
+        $this->putJson("/api/v1/projects/{$this->project->id}/finance/expenses/{$expenseId}/validate")
+            ->assertStatus(403);
+        $this->assertDatabaseHas('expenses', ['id' => $expenseId, 'status' => 'pending']);
+    }
+
+    public function test_coordinator_cannot_validate_or_pay_an_expense(): void
+    {
+        $expenseId = $this->submitExpenseAsCoordinator();
+        $this->approveAsCoordinator($expenseId);
+
+        Sanctum::actingAs($this->coordinator, ['*']);
+        $this->putJson("/api/v1/projects/{$this->project->id}/finance/expenses/{$expenseId}/validate")
+            ->assertStatus(403);
+    }
+
+    public function test_se_manager_and_field_agent_cannot_approve_opportunity(): void
+    {
+        $expenseId = $this->submitExpenseAsCoordinator();
+
+        $seManager = User::factory()->create(['org_id' => $this->project->org_id, 'role' => 'se_manager']);
+        Sanctum::actingAs($seManager, ['*']);
+        $this->putJson("/api/v1/projects/{$this->project->id}/finance/expenses/{$expenseId}/approve")->assertStatus(403);
+
+        $agent = User::factory()->create(['org_id' => $this->project->org_id, 'role' => 'field_agent']);
+        Sanctum::actingAs($agent, ['*']);
+        $this->putJson("/api/v1/projects/{$this->project->id}/finance/expenses/{$expenseId}/approve")->assertStatus(403);
+    }
+
+    public function test_cannot_approve_an_already_approved_expense_twice(): void
+    {
+        $expenseId = $this->submitExpenseAsCoordinator();
+        $this->approveAsCoordinator($expenseId);
+
+        Sanctum::actingAs($this->coordinator, ['*']);
+        $this->putJson("/api/v1/projects/{$this->project->id}/finance/expenses/{$expenseId}/approve")
+            ->assertStatus(403);
+    }
+
+    public function test_coordinator_approval_and_payment_are_tracked_by_distinct_actors_and_timestamps(): void
+    {
+        $expenseId = $this->submitExpenseAsCoordinator();
+        $this->approveAsCoordinator($expenseId);
+
+        $accountant = User::factory()->create(['org_id' => $this->project->org_id, 'role' => 'accountant']);
+        Sanctum::actingAs($accountant, ['*']);
+        $this->putJson("/api/v1/projects/{$this->project->id}/finance/expenses/{$expenseId}/validate")->assertStatus(200);
+
+        $this->assertDatabaseHas('expenses', [
+            'id' => $expenseId,
+            'status' => 'validated',
+            'coordinator_approved_by' => $this->approvingCoordinator->id,
+            'validated_by' => $accountant->id,
+        ]);
+    }
+
+    /**
+     * A pending AND a coordinator_approved expense are both still "engaged"
+     * funds — see BudgetLine::getCommitted().
+     */
+    public function test_coordinator_approved_expense_still_counts_as_committed(): void
+    {
+        $expenseId = $this->submitExpenseAsCoordinator(['amount' => 3000]);
+        $this->approveAsCoordinator($expenseId);
+
+        $response = $this->getJson("/api/v1/projects/{$this->project->id}/finance/summary")->assertStatus(200);
+        $response->assertJsonPath('summary.total_committed', 3000);
     }
 }

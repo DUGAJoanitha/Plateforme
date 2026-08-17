@@ -35,7 +35,7 @@ class ActivityController extends \App\Http\Controllers\Controller
         $this->authorizeProject($project);
 
         $rawActivities = $project->activities()
-            ->with(['responsible', 'assignees:id,name,role'])
+            ->with(['responsible', 'assignees:id,name,role', 'budgetLine:id,category'])
             ->orderBy('start_date')
             ->get();
 
@@ -58,6 +58,14 @@ class ActivityController extends \App\Http\Controllers\Controller
                 'depends_on' => $activity->depends_on,
                 'is_blocked' => $activity->isBlocked(),
                 'created_at' => $activity->created_at,
+                // Was previously write-only from this endpoint's perspective:
+                // an activity's budget_line_id could be set (either from the
+                // activity side, or from FinanceController::storeBudget()'s
+                // activity_ids) but never actually surfaced back to the
+                // Activities tab, so nobody could see which line an activity
+                // was actually tied to.
+                'budget_line_id' => $activity->budget_line_id,
+                'budget_line' => $activity->budgetLine,
             ]);
 
         // Derived from the already-fetched $rawActivities collection instead

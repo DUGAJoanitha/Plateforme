@@ -21,6 +21,26 @@
       </button>
     </div>
 
+    <!-- A2 — suggestions d'extraction automatique d'indicateurs depuis un
+         commentaire de projet. Jamais une écriture directe : le comptage
+         effectif n'existe que si la suggestion est explicitement acceptée. -->
+    <div v-if="isManager && extractionSuggestions.length" class="card space-y-3">
+      <div>
+        <h2 class="font-display font-semibold text-sm text-on-surface">Suggestions extraites des commentaires</h2>
+        <p class="text-xs mt-0.5" style="color:#8a9099">Détecté automatiquement dans un commentaire de projet — à vérifier avant d'enregistrer.</p>
+      </div>
+      <div v-for="s in extractionSuggestions" :key="s.id" class="flex items-center justify-between p-3 rounded-xl" style="border:1px solid #e7e8ea">
+        <div>
+          <p class="text-sm font-semibold" style="color:#16215a">{{ s.kpi?.name }} : {{ s.suggested_value }} {{ s.kpi?.unit }}</p>
+          <p class="text-xs mt-1" style="color:#8a9099">« {{ s.excerpt }} » — confiance {{ Math.round(s.confidence * 100) }}%</p>
+        </div>
+        <div class="flex gap-2 flex-shrink-0">
+          <button class="text-xs font-semibold hover:underline" style="color:#4a8fa8" @click="acceptExtractionSuggestion(s)">Accepter</button>
+          <button class="text-xs font-semibold hover:underline" style="color:#ba1a1a" @click="rejectExtractionSuggestion(s)">Rejeter</button>
+        </div>
+      </div>
+    </div>
+
     <!-- Chart widgets — scoped to the selected project only -->
     <div v-if="kpis.length" class="grid grid-cols-1 md:grid-cols-3 gap-4">
       <GaugeWidget
@@ -366,7 +386,44 @@ const load = async () => {
   if (selectedProjectId.value !== projectId) return
 
   trendKpiId.value = kpis.value.some((k) => k.id === trendKpiId.value) ? trendKpiId.value : (kpis.value[0]?.id || null)
-  await Promise.all([loadTrend(), loadPerformanceKpis()])
+  await Promise.all([loadTrend(), loadPerformanceKpis(), loadExtractionSuggestions()])
+}
+
+// A2 — suggestions issues de l'extraction automatique depuis un commentaire
+// de projet (texte libre) — jamais une écriture directe, toujours à valider.
+const extractionSuggestions = ref([])
+const loadExtractionSuggestions = async () => {
+  const projectId = selectedProjectId.value
+  if (!projectId) {
+    extractionSuggestions.value = []
+    return
+  }
+  try {
+    const res = await apiFetch(`/v1/projects/${projectId}/kpis/extraction-suggestions`)
+    if (selectedProjectId.value !== projectId) return
+    extractionSuggestions.value = res.data || []
+  } catch {
+    if (selectedProjectId.value === projectId) extractionSuggestions.value = []
+  }
+}
+
+const acceptExtractionSuggestion = async (s) => {
+  try {
+    await apiFetch(`/v1/kpi-extraction-suggestions/${s.id}/accept`, { method: 'POST' })
+    extractionSuggestions.value = extractionSuggestions.value.filter(x => x.id !== s.id)
+    await load()
+  } catch {
+    // Left in the list — the user can retry.
+  }
+}
+
+const rejectExtractionSuggestion = async (s) => {
+  try {
+    await apiFetch(`/v1/kpi-extraction-suggestions/${s.id}/reject`, { method: 'POST' })
+    extractionSuggestions.value = extractionSuggestions.value.filter(x => x.id !== s.id)
+  } catch {
+    // Left in the list — the user can retry.
+  }
 }
 
 const loadProjects = async () => {

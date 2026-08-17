@@ -5,6 +5,7 @@ import '../core/services/my_work_service.dart';
 import '../core/theme/app_theme.dart';
 import '../core/widgets/app_ui.dart';
 import '../core/widgets/scale_button.dart';
+import 'expense_submission_screen.dart';
 
 /// "Mon travail" tab (Partie D) — the field_agent-facing mirror of
 /// Frontend/app/pages/my-work.vue's "Tâches" tab: activities assigned to the
@@ -275,41 +276,121 @@ class _MyWorkScreenState extends State<MyWorkScreen> {
   Widget _buildTaskCard(Map<String, dynamic> item, Color accent) {
     final status = item['status'] as String?;
     final projectName = item['project_name'] as String?;
+    final budgetLine = item['budget_line'] as Map<String, dynamic>?;
 
-    return Container(
-      margin: const EdgeInsets.only(bottom: 10),
-      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
-      decoration: BoxDecoration(
-        color: AppColors.surface,
-        borderRadius: BorderRadius.circular(14),
-        boxShadow: AppColors.cardShadow(opacity: 0.05),
-        border: Border(left: BorderSide(color: accent, width: 3)),
-      ),
-      child: Row(
-        children: [
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  item['title'] as String? ?? '',
-                  style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 14),
-                  overflow: TextOverflow.ellipsis,
-                ),
-                const SizedBox(height: 2),
-                Text(
-                  projectName != null ? '$projectName · ${_statusLabels[status] ?? status ?? ''}' : 'Tâche personnelle',
-                  style: const TextStyle(color: AppColors.textSecondary, fontSize: 12),
-                ),
-              ],
+    return InkWell(
+      onTap: item['source'] == 'activity' ? () => _showTaskDetail(item) : null,
+      borderRadius: BorderRadius.circular(14),
+      child: Container(
+        margin: const EdgeInsets.only(bottom: 10),
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+        decoration: BoxDecoration(
+          color: AppColors.surface,
+          borderRadius: BorderRadius.circular(14),
+          boxShadow: AppColors.cardShadow(opacity: 0.05),
+          border: Border(left: BorderSide(color: accent, width: 3)),
+        ),
+        child: Row(
+          children: [
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    item['title'] as String? ?? '',
+                    style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 14),
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                  const SizedBox(height: 2),
+                  Text(
+                    projectName != null ? '$projectName · ${_statusLabels[status] ?? status ?? ''}' : 'Tâche personnelle',
+                    style: const TextStyle(color: AppColors.textSecondary, fontSize: 12),
+                  ),
+                  if (budgetLine != null) ...[
+                    const SizedBox(height: 4),
+                    Text(
+                      '💰 ${budgetLine['category']} · ${budgetLine['balance']} FCFA disponible',
+                      style: const TextStyle(color: AppColors.brandTeal, fontSize: 11, fontWeight: FontWeight.w600),
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ],
+                ],
+              ),
             ),
+            const SizedBox(width: 8),
+            Text(
+              _dateLabel(item['due_date'] as String?),
+              style: TextStyle(color: accent, fontSize: 12, fontWeight: FontWeight.bold),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  // Tapping an activity (personal tasks have no budget/expense concept, so
+  // they never open this) shows what budget backs it and offers a shortcut
+  // straight into a pre-filled expense submission — previously the only way
+  // to submit an expense was the Finance FAB, with no link back to the
+  // activity that motivated it.
+  void _showTaskDetail(Map<String, dynamic> item) {
+    final budgetLine = item['budget_line'] as Map<String, dynamic>?;
+    showModalBottomSheet(
+      context: context,
+      shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(20))),
+      builder: (context) => SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.all(20),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(item['title'] as String? ?? '', style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 16)),
+              const SizedBox(height: 4),
+              Text(item['project_name'] as String? ?? '', style: const TextStyle(color: AppColors.textSecondary, fontSize: 13)),
+              const SizedBox(height: 16),
+              if (budgetLine != null) ...[
+                Container(
+                  padding: const EdgeInsets.all(14),
+                  decoration: BoxDecoration(color: AppColors.background, borderRadius: BorderRadius.circular(12)),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text('Budget alloué : ${budgetLine['category']}', style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 13)),
+                      const SizedBox(height: 4),
+                      Text(
+                        'Alloué : ${budgetLine['allocated']} FCFA · Disponible : ${budgetLine['balance']} FCFA',
+                        style: const TextStyle(color: AppColors.textSecondary, fontSize: 12),
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(height: 16),
+                SizedBox(
+                  width: double.infinity,
+                  child: ElevatedButton(
+                    style: ElevatedButton.styleFrom(backgroundColor: AppColors.brandTeal, padding: const EdgeInsets.symmetric(vertical: 14)),
+                    onPressed: () {
+                      Navigator.of(context).pop();
+                      Navigator.of(context).push(MaterialPageRoute(
+                        builder: (_) => ExpenseSubmissionScreen(
+                          initialProjectId: item['project_id'] as int?,
+                          initialActivityId: item['id'] as int?,
+                          initialBudgetLineId: budgetLine['id'] as int?,
+                        ),
+                      ));
+                    },
+                    child: const Text('Soumettre une dépense', style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold)),
+                  ),
+                ),
+              ] else
+                const Text(
+                  "Aucun budget alloué à cette activité pour l'instant.",
+                  style: TextStyle(color: AppColors.textSecondary, fontSize: 13),
+                ),
+            ],
           ),
-          const SizedBox(width: 8),
-          Text(
-            _dateLabel(item['due_date'] as String?),
-            style: TextStyle(color: accent, fontSize: 12, fontWeight: FontWeight.bold),
-          ),
-        ],
+        ),
       ),
     );
   }

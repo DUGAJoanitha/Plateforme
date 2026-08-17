@@ -6,6 +6,7 @@ use App\Models\Activity;
 use App\Models\BudgetLine;
 use App\Models\FieldForm;
 use App\Models\FieldSubmission;
+use App\Models\KPI;
 use App\Models\Organisation;
 use App\Models\Project;
 use App\Models\Risk;
@@ -62,6 +63,15 @@ class ScanDetectedRisksTest extends TestCase
     {
         $submission = FieldSubmission::factory()->create(['form_id' => $form->id]);
         $submission->forceFill(['created_at' => $createdAt])->save();
+
+        return $submission;
+    }
+
+    /** Same idea as submissionAt(), but backdates updated_at with status='validated' — B3's proxy for "date de validation". */
+    private function validatedSubmissionAt(FieldForm $form, $updatedAt): FieldSubmission
+    {
+        $submission = FieldSubmission::factory()->create(['form_id' => $form->id, 'status' => 'validated']);
+        $submission->forceFill(['updated_at' => $updatedAt])->save();
 
         return $submission;
     }
@@ -291,6 +301,168 @@ class ScanDetectedRisksTest extends TestCase
         $risk = Risk::where('source_type', 'low_field_activity')->firstOrFail();
 
         $this->submissionAt($form, now());
+        $this->artisan('risks:scan-detected');
+
+        $this->assertSame('closed', $risk->fresh()->status);
+    }
+
+    // ── Règle 5 (B3, KRI) : blocage de la validation S&E (aucune validation depuis 45 jours) ──
+
+    public function test_detects_se_validation_stale_when_submissions_exist_but_none_validated_recently(): void
+    {
+        $project = $this->makeProject();
+        $form = FieldForm::factory()->create(['project_id' => $project->id]);
+        // A submission exists (keeps rule 4 from also firing) but its last
+        // validation is old.
+        $this->submissionAt($form, now()->subDays(2));
+        $this->validatedSubmissionAt($form, now()->subDays(50));
+
+        $this->artisan('risks:scan-detected');
+
+        $risk = Risk::where('project_id', $project->id)->where('source_type', 'se_validation_stale')->first();
+        $this->assertNotNull($risk);
+        $this->assertSame('Technique', $risk->category);
+        $this->assertNull($risk->identified_by);
+    }
+
+    public function test_no_se_validation_stale_risk_with_a_recent_validation(): void
+    {
+        $project = $this->makeProject();
+        $form = FieldForm::factory()->create(['project_id' => $project->id]);
+        $this->validatedSubmissionAt($form, now()->subDays(5));
+
+        $this->artisan('risks:scan-detected');
+
+        $this->assertSame(0, Risk::where('source_type', 'se_validation_stale')->count());
+    }
+
+    public function test_no_se_validation_stale_risk_when_there_are_no_submissions_at_all(): void
+    {
+        $project = $this->makeProject();
+        FieldForm::factory()->create(['project_id' => $project->id]);
+
+        $this->artisan('risks:scan-detected');
+
+        // Nothing to validate yet isn't the same failure mode as "validation
+        // stopped" — rule 4 (low_field_activity) already covers the
+        // no-submissions-at-all case, this rule shouldn't double up on it.
+        $this->assertSame(0, Risk::where('source_type', 'se_validation_stale')->count());
+    }
+
+    public function test_auto_closes_se_validation_stale_risk_once_a_validation_comes_in(): void
+    {
+        $project = $this->makeProject();
+        $form = FieldForm::factory()->create(['project_id' => $project->id]);
+        $this->submissionAt($form, now()->subDays(2));
+        $this->validatedSubmissionAt($form, now()->subDays(50));
+        $this->artisan('risks:scan-detected');
+        $risk = Risk::where('source_type', 'se_validation_stale')->firstOrFail();
+
+        $this->validatedSubmissionAt($form, now());
+        $this->artisan('risks:scan-detected');
+
+        $this->assertSame('closed', $risk->fresh()->status);
+    }
+
+    // ── Règle 6 (A3) : détecteur d'incohérence finance <-> terrain ──
+
+    public function test_detects_finance_operational_gap_when_cost_per_unit_exceeds_the_expected_range(): void
+    {
+        $project = $this->makeProject();
+        $kpi = KPI::factory()->create(['project_id' => $project->id, 'type' => 'project', 'current_value' => 50]);
+        $budgetLine = BudgetLine::factory()->create([
+            'project_id' => $project->id,
+            'category' => 'Vaccins',
+            'allocated' => 1_000_000,
+            'spent' => 500_000, // 500 000 / 50 = 10 000 par unité
+            'expected_unit_cost_min' => 1000,
+            'expected_unit_cost_max' => 3000,
+            'unit_kpi_id' => $kpi->id,
+        ]);
+
+        $this->artisan('risks:scan-detected');
+
+        $risk = Risk::where('project_id', $project->id)
+            ->where('source_type', 'finance_operational_gap')
+            ->where('source_id', $budgetLine->id)
+            ->first();
+        $this->assertNotNull($risk);
+        $this->assertSame('Financier', $risk->category);
+        $this->assertStringContainsString('Écart anormal', $risk->description);
+        $this->assertNotNull($risk->mitigation);
+    }
+
+    public function test_no_finance_operational_gap_risk_when_cost_per_unit_is_within_range(): void
+    {
+        $project = $this->makeProject();
+        $kpi = KPI::factory()->create(['project_id' => $project->id, 'type' => 'project', 'current_value' => 250]);
+        BudgetLine::factory()->create([
+            'project_id' => $project->id,
+            'allocated' => 1_000_000,
+            'spent' => 500_000, // 500 000 / 250 = 2 000 par unité — dans la fourchette
+            'expected_unit_cost_min' => 1000,
+            'expected_unit_cost_max' => 3000,
+            'unit_kpi_id' => $kpi->id,
+        ]);
+
+        $this->artisan('risks:scan-detected');
+
+        $this->assertSame(0, Risk::where('source_type', 'finance_operational_gap')->count());
+    }
+
+    public function test_no_finance_operational_gap_risk_without_a_configured_unit_cost_range(): void
+    {
+        $project = $this->makeProject();
+        $kpi = KPI::factory()->create(['project_id' => $project->id, 'type' => 'project', 'current_value' => 50]);
+        BudgetLine::factory()->create([
+            'project_id' => $project->id,
+            'allocated' => 1_000_000,
+            'spent' => 500_000,
+            'expected_unit_cost_min' => null,
+            'expected_unit_cost_max' => null,
+            'unit_kpi_id' => $kpi->id,
+        ]);
+
+        $this->artisan('risks:scan-detected');
+
+        $this->assertSame(0, Risk::where('source_type', 'finance_operational_gap')->count());
+    }
+
+    public function test_no_finance_operational_gap_risk_when_nothing_delivered_yet(): void
+    {
+        $project = $this->makeProject();
+        $kpi = KPI::factory()->create(['project_id' => $project->id, 'type' => 'project', 'current_value' => 0]);
+        BudgetLine::factory()->create([
+            'project_id' => $project->id,
+            'allocated' => 1_000_000,
+            'spent' => 500_000,
+            'expected_unit_cost_min' => 1000,
+            'expected_unit_cost_max' => 3000,
+            'unit_kpi_id' => $kpi->id,
+        ]);
+
+        $this->artisan('risks:scan-detected');
+
+        $this->assertSame(0, Risk::where('source_type', 'finance_operational_gap')->count());
+    }
+
+    public function test_auto_closes_finance_operational_gap_risk_once_back_in_range(): void
+    {
+        $project = $this->makeProject();
+        $kpi = KPI::factory()->create(['project_id' => $project->id, 'type' => 'project', 'current_value' => 50]);
+        $budgetLine = BudgetLine::factory()->create([
+            'project_id' => $project->id,
+            'allocated' => 1_000_000,
+            'spent' => 500_000,
+            'expected_unit_cost_min' => 1000,
+            'expected_unit_cost_max' => 3000,
+            'unit_kpi_id' => $kpi->id,
+        ]);
+        $this->artisan('risks:scan-detected');
+        $risk = Risk::where('source_type', 'finance_operational_gap')->where('source_id', $budgetLine->id)->firstOrFail();
+
+        // More units delivered brings the cost/unit back within range.
+        $kpi->update(['current_value' => 250]);
         $this->artisan('risks:scan-detected');
 
         $this->assertSame('closed', $risk->fresh()->status);

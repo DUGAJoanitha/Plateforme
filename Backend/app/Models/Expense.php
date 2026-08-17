@@ -6,6 +6,7 @@ use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\HasMany;
+use Illuminate\Support\Facades\Storage;
 
 class Expense extends Model
 {
@@ -24,6 +25,8 @@ class Expense extends Model
         'requires_coordinator_notification',
         'validated_by',
         'validated_at',
+        'coordinator_approved_by',
+        'coordinator_approved_at',
         'submitted_by',
         // Plan §B.7 — multi-devises : voir la migration pour la sémantique
         // exacte de chaque champ (currency null = devise du projet).
@@ -32,14 +35,19 @@ class Expense extends Model
         'amount_in_reference_currency',
         // Plan §B.8 — journal de trésorerie (caisse/banque) d'où sort l'argent.
         'journal_id',
+        // Plan §D — alertes d'éligibilité bailleur détectées à la
+        // soumission (jamais bloquantes, voir FunderEligibilityService).
+        'eligibility_warnings',
     ];
 
     protected $casts = [
         'amount' => 'decimal:2',
         'requires_coordinator_notification' => 'boolean',
         'validated_at' => 'datetime',
+        'coordinator_approved_at' => 'datetime',
         'exchange_rate' => 'decimal:6',
         'amount_in_reference_currency' => 'decimal:2',
+        'eligibility_warnings' => 'json',
     ];
 
     // A1: the accountant needs a visible "no proof" signal without the
@@ -48,11 +56,21 @@ class Expense extends Model
     // Deliberately informational only: validateExpense() never checks this,
     // by design (see ExpensePolicy's docblock) — a missing proof warns, it
     // never blocks.
-    protected $appends = ['has_proof'];
+    protected $appends = ['has_proof', 'proof_display_url'];
 
     public function getHasProofAttribute(): bool
     {
         return $this->proof_url !== null;
+    }
+
+    /**
+     * proof_url stores a raw `public` disk path — this is the directly
+     * renderable/downloadable URL a reviewer (accountant, or partner once
+     * an expense is validated) actually needs.
+     */
+    public function getProofDisplayUrlAttribute(): ?string
+    {
+        return $this->proof_url ? Storage::disk('public')->url($this->proof_url) : null;
     }
 
     /**
@@ -113,11 +131,19 @@ class Expense extends Model
     }
 
     /**
-     * Get the user who validated this expense
+     * Get the user who validated (paid) this expense
      */
     public function validator(): BelongsTo
     {
         return $this->belongsTo(User::class, 'validated_by');
+    }
+
+    /**
+     * Get the coordinator who approved this expense's opportunity (step 1)
+     */
+    public function coordinatorApprover(): BelongsTo
+    {
+        return $this->belongsTo(User::class, 'coordinator_approved_by');
     }
 
     /**
@@ -126,6 +152,22 @@ class Expense extends Model
     public function submitter(): BelongsTo
     {
         return $this->belongsTo(User::class, 'submitted_by');
+    }
+
+    /**
+     * Coordinator's "opportunity" approval — step 1 of 2. Never touches
+     * validated_by/validated_at, which specifically mean "the accountant
+     * paid this" (see validate() below); this is a distinct sign-off with
+     * its own actor and timestamp so both approvals stay individually
+     * auditable.
+     */
+    public function approve(User $user): void
+    {
+        $this->update([
+            'status' => 'coordinator_approved',
+            'coordinator_approved_by' => $user->id,
+            'coordinator_approved_at' => now(),
+        ]);
     }
 
     /**

@@ -34,6 +34,16 @@ class Funder extends Model
         return $this->hasMany(ProjectFunder::class, 'funder_id');
     }
 
+    public function accountCodes(): HasMany
+    {
+        return $this->hasMany(FunderAccountCode::class, 'funder_id');
+    }
+
+    public function eligibilityRules(): HasMany
+    {
+        return $this->hasMany(FunderEligibilityRule::class, 'funder_id');
+    }
+
     public function projects(): BelongsToMany
     {
         return $this->belongsToMany(Project::class, 'project_funders')

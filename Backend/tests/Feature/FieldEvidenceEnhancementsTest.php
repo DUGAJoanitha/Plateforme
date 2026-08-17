@@ -106,11 +106,15 @@ class FieldEvidenceEnhancementsTest extends TestCase
     }
 
     /**
-     * A network failure or an unparseable AI response must never flag a
+     * A network failure or an unparseable AI response must never FLAG a
      * submission — the AI call failing is an infrastructure problem, not a
-     * fraud signal.
+     * fraud signal. It must also never silently report 'pass' though: that
+     * would tell a reviewer the photo was actually checked and came back
+     * clean, when no check happened at all (this is what previously hid a
+     * Gemini quota outage from every reviewer — see AIService::
+     * analyzePhotoPlausibility()). 'warning' says so honestly instead.
      */
-    public function test_visual_analysis_degrades_to_pass_when_the_ai_call_fails(): void
+    public function test_visual_analysis_reports_unavailable_instead_of_a_false_pass_when_the_ai_call_fails(): void
     {
         config(['services.gemini.key' => 'test-key', 'services.openai.key' => null]);
         $this->app->forgetInstance(AIService::class);
@@ -123,7 +127,8 @@ class FieldEvidenceEnhancementsTest extends TestCase
         $results = app(EvidenceValidationService::class)->evaluate($submission);
         $visualCheck = collect($results)->firstWhere('check_type', 'ai_visual_analysis');
 
-        $this->assertSame('pass', $visualCheck['result']);
+        $this->assertSame('warning', $visualCheck['result']);
+        $this->assertNotEmpty($visualCheck['details']['message']);
     }
 
     public function test_visual_analysis_is_skipped_without_a_photo(): void

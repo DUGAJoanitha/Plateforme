@@ -419,6 +419,96 @@ class KPIController extends \App\Http\Controllers\Controller
     }
 
     /**
+     * A2 — GET /v1/projects/{project}/kpi-extraction-suggestions
+     * Suggestions en attente issues du texte libre (commentaires), distinctes
+     * des KpiSuggestion ci-dessus (celles-là proposent de NOUVEAUX KPI selon
+     * le type de projet ; celles-ci proposent une VALEUR pour un KPI déjà
+     * existant, extraite d'un commentaire — voir ExtractKpiFromCommentJob).
+     */
+    public function extractionSuggestions(Project $project): JsonResponse
+    {
+        $this->authorizeProject($project);
+        $this->authorize('viewAny', KPI::class);
+
+        return response()->json([
+            'data' => \App\Models\KpiExtractionSuggestion::where('project_id', $project->id)
+                ->where('status', 'pending')
+                ->with('kpi:id,name,unit')
+                ->latest()
+                ->get(),
+        ]);
+    }
+
+    /**
+     * POST /v1/kpi-extraction-suggestions/{suggestion}/accept — crée une
+     * vraie KPIMeasure (source='ai_extraction', collected_by=null : marque
+     * son origine IA, même convention que le null identified_by d'un risque
+     * auto-détecté). La valeur peut être corrigée à l'acceptation.
+     */
+    public function acceptExtractionSuggestion(Request $request, \App\Models\KpiExtractionSuggestion $suggestion): JsonResponse
+    {
+        $this->authorizeProject($suggestion->project);
+        $kpi = $suggestion->kpi;
+        $this->authorize('addMeasure', $kpi);
+
+        if ($suggestion->status !== 'pending') {
+            abort(422, 'Cette suggestion a déjà été traitée.');
+        }
+
+        $validated = $request->validate([
+            'value' => 'nullable|numeric',
+        ]);
+        $finalValue = $validated['value'] ?? $suggestion->suggested_value;
+
+        $wasOnTrack = $kpi->isOnTrack();
+
+        $measure = $kpi->measures()->create([
+            'value' => $finalValue,
+            'source' => 'ai_extraction',
+            'collected_at' => now(),
+            'collected_by' => null,
+            'notes' => "Extrait automatiquement : \"{$suggestion->excerpt}\"",
+        ]);
+
+        $kpi->recalculateCurrentValueFromMeasures();
+        $suggestion->update(['status' => 'accepted']);
+
+        if (!$wasOnTrack && $kpi->isOnTrack()) {
+            $this->notifications->notifyOrgRoles(
+                $suggestion->project,
+                ['coordinator', 'se_manager'],
+                'kpi_milestone',
+                'Objectif KPI atteint',
+                "Le KPI \"{$kpi->name}\" du projet \"{$suggestion->project->name}\" a atteint son objectif ({$kpi->current_value}/{$kpi->target_value} {$kpi->unit}).",
+                "/kpis?project={$suggestion->project_id}&kpi={$kpi->id}",
+                ['kpi_id' => $kpi->id, 'project_id' => $suggestion->project_id]
+            );
+        }
+
+        return response()->json([
+            'message' => 'Mesure enregistrée à partir de la suggestion IA',
+            'data' => ['measure' => $measure, 'kpi_performance' => $kpi->calculatePerformance()],
+        ], 201);
+    }
+
+    /**
+     * POST /v1/kpi-extraction-suggestions/{suggestion}/reject — rien créé.
+     */
+    public function rejectExtractionSuggestion(\App\Models\KpiExtractionSuggestion $suggestion): JsonResponse
+    {
+        $this->authorizeProject($suggestion->project);
+        $this->authorize('addMeasure', $suggestion->kpi);
+
+        if ($suggestion->status !== 'pending') {
+            abort(422, 'Cette suggestion a déjà été traitée.');
+        }
+
+        $suggestion->update(['status' => 'rejected']);
+
+        return response()->json(['message' => 'Suggestion rejetée']);
+    }
+
+    /**
      * Delete a KPI
      */
     public function destroy(Project $project, KPI $kpi): JsonResponse

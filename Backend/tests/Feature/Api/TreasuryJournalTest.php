@@ -74,6 +74,12 @@ class TreasuryJournalTest extends TestCase
 
         $this->assertSame(100000.0, $journal->fresh()->getCurrentBalance());
 
+        // Approval must come from a coordinator OTHER than the submitter —
+        // self-approval is refused (ExpensePolicy::approve()).
+        $approvingCoordinator = User::factory()->create(['org_id' => $this->org->id, 'role' => 'coordinator']);
+        Sanctum::actingAs($approvingCoordinator, ['*']);
+        $this->putJson("/api/v1/projects/{$this->project->id}/finance/expenses/{$expenseId}/approve")->assertStatus(200);
+
         $accountant = User::factory()->create(['org_id' => $this->org->id, 'role' => 'accountant']);
         Sanctum::actingAs($accountant, ['*']);
         $this->putJson("/api/v1/projects/{$this->project->id}/finance/expenses/{$expenseId}/validate")->assertStatus(200);

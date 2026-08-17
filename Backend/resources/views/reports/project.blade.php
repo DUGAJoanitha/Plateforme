@@ -126,6 +126,20 @@
         <div class="progress-wrap"><div class="progress-fill {{ $cls }}" style="width:{{ $pct }}%"></div></div>
         <p style="font-size:10px;color:#5b6474;text-align:right;margin-bottom:15px;">{{ $pct }}% complété</p>
 
+        {{-- A6 — synthèse narrative générée automatiquement à partir des
+             données ci-dessus, toujours marquée "brouillon — à relire" :
+             jamais envoyée au bailleur sans relecture humaine. --}}
+        @if(!empty($narrative))
+        <h2>Synthèse (brouillon IA — à relire avant envoi)</h2>
+        <div class="ai-box">
+            @foreach(explode("\n\n", trim($narrative)) as $paragraph)
+                @if(trim($paragraph) !== '')
+                <p style="font-size:11px;color:#16233b;margin-bottom:8px;line-height:1.5;">{{ trim($paragraph) }}</p>
+                @endif
+            @endforeach
+        </div>
+        @endif
+
         {{-- ═══ ACTIVITÉS ═══ --}}
         @if(isset($activities) && $activities->count())
         <h2>Activités du Projet</h2>

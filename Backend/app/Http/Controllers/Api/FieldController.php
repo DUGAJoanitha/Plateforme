@@ -3,6 +3,8 @@
 namespace App\Http\Controllers\Api;
 
 use App\Concerns\AuthorizesOrganisation;
+use App\Jobs\BlurSubmissionFacesJob;
+use App\Jobs\EstimateSubmissionHeadcountJob;
 use App\Jobs\ValidateFieldSubmissionEvidenceJob;
 use App\Models\Activity;
 use App\Models\FieldForm;
@@ -91,12 +93,63 @@ class FieldController extends \App\Http\Controllers\Controller
             'requires_signature' => 'boolean',
         ]);
 
+        // The client sends schema_json as an already-JSON.stringify()'d
+        // string (validated above by the 'json' rule, which only checks it
+        // parses — it doesn't decode it). FieldForm::schema_json carries a
+        // 'json' Eloquent cast, which re-encodes on save — assigning the raw
+        // string here would encode it a second time, so every read back
+        // decodes to a STRING (the original JSON text) instead of an array,
+        // silently discarding every field on both web and mobile. Decoding
+        // it here hands the cast a real array, so it's encoded exactly once.
+        $validated['schema_json'] = json_decode($validated['schema_json'], true);
+
         $form = $project->fieldForms()->create($validated)->refresh();
 
         return response()->json([
             'message' => 'Field form created successfully',
             'data' => $form->load('activity:id,name'),
         ], 201);
+    }
+
+    /**
+     * Edit an existing field form — most notably schema_json, which is the
+     * only way to add/remove fields after creation (there was previously no
+     * such route: a coordinator could only build the field list once, at
+     * creation time, with no way back in to add a forgotten field). Bumps
+     * `version` so a field_agent mid-collection can tell the form changed
+     * under them.
+     */
+    public function updateForm(Request $request, Project $project, FieldForm $form): JsonResponse
+    {
+        $this->authorizeProject($project);
+        abort_if($form->project_id !== $project->id, 404);
+        $this->authorize('update', $form);
+
+        $validated = $request->validate([
+            'name' => 'sometimes|required|string|max:255',
+            'description' => 'nullable|string',
+            'activity_id' => ['sometimes', 'required', Rule::exists('activities', 'id')->where('project_id', $project->id)],
+            'schema_json' => 'sometimes|required|json',
+            'kpi_id' => 'nullable|exists:kpis,id',
+            'kpi_value_field' => 'nullable|required_with:kpi_id|string|max:255',
+            'requires_photo' => 'boolean',
+            'requires_gps' => 'boolean',
+            'requires_signature' => 'boolean',
+        ]);
+
+        if (isset($validated['schema_json'])) {
+            // Same double-encoding trap as storeForm() — decode once here so
+            // the model's 'json' cast only encodes it once on save.
+            $validated['schema_json'] = json_decode($validated['schema_json'], true);
+            $validated['version'] = $form->version + 1;
+        }
+
+        $form->update($validated);
+
+        return response()->json([
+            'message' => 'Field form updated successfully',
+            'data' => $form->fresh()->load('activity:id,name'),
+        ]);
     }
 
     /**
@@ -219,6 +272,8 @@ class FieldController extends \App\Http\Controllers\Controller
         // and a flagged submission must stay "en attente de vérification",
         // which wouldn't make sense on an activity already marked completed.
         ValidateFieldSubmissionEvidenceJob::dispatch($submission->id);
+        // A4 — comptage indicatif de personnes sur la photo, jamais bloquant.
+        EstimateSubmissionHeadcountJob::dispatch($submission->id);
 
         return response()->json([
             'message' => 'Data submitted successfully',
@@ -312,8 +367,15 @@ class FieldController extends \App\Http\Controllers\Controller
         $query = FieldSubmission::whereIn('form_id', $formIds)
             ->with(['agent', 'activity', 'form', 'fraudCheckResults']);
 
-        if ($request->has('status')) {
-            $query->where('status', $request->status);
+        // Accepts a single status or a comma-separated list — the "Soumissions
+        // à revoir" screen (Frontend/app/pages/field/review.vue) passes
+        // "flagged_fraud,rejected,pending" so a coordinator sees one unified
+        // queue of everything needing attention: open fraud flags, rejections
+        // still awaiting the agent's correction, and their resubmissions
+        // (which land back here as a fresh 'pending' row) — not just fraud
+        // flags as before.
+        if ($request->filled('status')) {
+            $query->whereIn('status', explode(',', $request->string('status')));
         }
 
         $submissions = $query->orderBy('created_at', 'desc')->paginate(20);
@@ -368,6 +430,11 @@ class FieldController extends \App\Http\Controllers\Controller
 
         $submission->validate();
         $this->recordKpiMeasureFromSubmission($submission, $project);
+        // Module 4 (RGPD) — le comptage vient d'être validé par un humain :
+        // les photos entrent dans le stockage définitif, donc les visages
+        // sont anonymisés maintenant (voir BlurSubmissionFacesJob, qui
+        // explique pourquoi pas plus tôt).
+        BlurSubmissionFacesJob::dispatch($submission->id);
         // Plan §G — the only path that actually closes the linked activity
         // out: the anti-fraud job/clearFlag only ever get it as far as
         // 'awaiting_validation' now (see FieldSubmission::
@@ -477,6 +544,22 @@ class FieldController extends \App\Http\Controllers\Controller
             if ($activity && $activity->status === 'awaiting_validation') {
                 $activity->update(['status' => 'in_progress']);
             }
+        }
+
+        // The agent previously had no way to learn a submission was rejected
+        // short of manually reopening the form — agentAlreadySubmitted()
+        // already excludes 'rejected' from its status check, so resubmission
+        // was always technically possible, it just went unannounced.
+        $submission->loadMissing('agent', 'form.project');
+        if ($submission->agent) {
+            $this->notifications->notifyUser(
+                $submission->agent,
+                'system_message',
+                'Soumission terrain rejetée — correction demandée',
+                "Votre soumission pour \"{$submission->form?->name}\" a été rejetée : {$validated['reason']} Merci de corriger et de soumettre à nouveau.",
+                "/field?project={$submission->form?->project_id}",
+                ['submission_id' => $submission->id, 'project_id' => $submission->form?->project_id]
+            );
         }
 
         return response()->json([
@@ -619,6 +702,9 @@ class FieldController extends \App\Http\Controllers\Controller
                 // check still applies here even without photos, closing the
                 // bypass this endpoint used to leave wide open.
                 ValidateFieldSubmissionEvidenceJob::dispatch($submission->id);
+                // A4 — no-op today (this endpoint doesn't accept photos_json
+                // yet), dispatched for parity if that ever changes.
+                EstimateSubmissionHeadcountJob::dispatch($submission->id);
 
                 $syncedCount++;
             } catch (\Exception $e) {

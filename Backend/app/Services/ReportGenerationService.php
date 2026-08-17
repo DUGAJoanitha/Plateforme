@@ -61,6 +61,16 @@ class ReportGenerationService
             });
         }
 
+        // A6 — brouillon de synthèse rédigée, contraint aux $stats déjà
+        // calculées ci-dessus + aux difficultés déjà identifiées par les
+        // recommandations IA existantes (jamais un nouveau chiffre inventé).
+        $difficulties = $aiRecommendations->map(function ($rec) {
+            $content = is_array($rec->content) ? $rec->content : json_decode($rec->content, true);
+
+            return $content['description'] ?? null;
+        })->filter()->values()->all();
+        $narrative = $this->aiService->generateReportNarrative($project, $stats, $difficulties);
+
         $reportTitle = $title ?? "Rapport {$type} — {$project->name} — ".now()->format('d/m/Y');
         $report = Report::create([
             'project_id' => $project->id,
@@ -76,6 +86,7 @@ class ReportGenerationService
             'report' => $report,
             'project' => $project,
             'stats' => $stats,
+            'narrative' => $narrative,
             'aiRecommendations' => $aiRecommendations,
             'activities' => in_array($type, ['activities', 'full']) ? $project->activities : collect(),
             'kpis' => in_array($type, ['summary', 'full']) ? $project->kpis : collect(),

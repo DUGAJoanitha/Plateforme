@@ -54,6 +54,12 @@ class AIRecommendation extends Model
      * single caller emitting several recommendation types under the same
      * source_type (e.g. AIController::analyze()'s 'manual_analysis') doesn't
      * collapse them into one.
+     *
+     * $extra carries source-specific payload merged into the same content
+     * JSON (e.g. the historical risk a mitigation recommendation was drawn
+     * from — see GenerateRiskMitigationRecommendationJob). Optional and
+     * empty by default, so every pre-existing caller keeps producing exactly
+     * the same four-key content it always did.
      */
     public static function upsertFor(
         Project $project,
@@ -63,9 +69,10 @@ class AIRecommendation extends Model
         string $title,
         string $description,
         string $priority,
-        float $confidence
+        float $confidence,
+        array $extra = []
     ): self {
-        $content = json_encode(compact('type', 'title', 'description', 'priority'), JSON_UNESCAPED_UNICODE);
+        $content = json_encode([...compact('type', 'title', 'description', 'priority'), ...$extra], JSON_UNESCAPED_UNICODE);
 
         $existing = static::where('project_id', $project->id)
             ->where('type', $type)

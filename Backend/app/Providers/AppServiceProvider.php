@@ -9,6 +9,8 @@ use App\Models\BudgetReallocationRequest;
 use App\Models\Expense;
 use App\Models\FieldForm;
 use App\Models\FieldSubmission;
+use App\Models\FunderAccountCode;
+use App\Models\FunderEligibilityRule;
 use App\Models\FunderTranche;
 use App\Models\KPI;
 use App\Models\LogframeEntry;
@@ -26,6 +28,8 @@ use App\Policies\BudgetReallocationRequestPolicy;
 use App\Policies\ExpensePolicy;
 use App\Policies\FieldFormPolicy;
 use App\Policies\FieldSubmissionPolicy;
+use App\Policies\FunderAccountCodePolicy;
+use App\Policies\FunderEligibilityRulePolicy;
 use App\Policies\FunderTranchePolicy;
 use App\Policies\KPIPolicy;
 use App\Policies\LogframeEntryPolicy;
@@ -73,6 +77,8 @@ class AppServiceProvider extends ServiceProvider
         Gate::policy(Project::class, ProjectPolicy::class);
         Gate::policy(ProjectFunder::class, ProjectFunderPolicy::class);
         Gate::policy(FunderTranche::class, FunderTranchePolicy::class);
+        Gate::policy(FunderAccountCode::class, FunderAccountCodePolicy::class);
+        Gate::policy(FunderEligibilityRule::class, FunderEligibilityRulePolicy::class);
         Gate::policy(TreasuryJournal::class, TreasuryJournalPolicy::class);
 
         // Channel authorization callbacks (Broadcast::channel(...)) only —

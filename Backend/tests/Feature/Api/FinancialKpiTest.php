@@ -106,7 +106,10 @@ class FinancialKpiTest extends TestCase
         ]);
         $expense = Expense::factory()->create([
             'budget_line_id' => $budgetLine->id,
-            'status' => 'pending',
+            // Already past the coordinator's opportunity approval — this
+            // test exercises the accountant's validate() KPI side effect,
+            // not the approval workflow itself (see FinanceExpenseTest).
+            'status' => 'coordinator_approved',
             'amount' => 2_000_000,
             'submitted_by' => $this->coordinator->id,
         ]);
@@ -135,7 +138,7 @@ class FinancialKpiTest extends TestCase
         ]);
         $expense = Expense::factory()->create([
             'budget_line_id' => $budgetLine->id,
-            'status' => 'pending',
+            'status' => 'coordinator_approved',
             'amount' => 1_500_000,
             'submitted_by' => $this->coordinator->id,
         ]);

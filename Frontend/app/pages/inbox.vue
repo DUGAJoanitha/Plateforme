@@ -107,6 +107,9 @@ const typeMetaMap = {
   overdue_manual: { icon: 'AlertTriangle', color: '#ba1a1a', bg: 'rgba(186,26,26,0.1)' },
   activity_completed: { icon: 'CheckCircle', color: '#2e7d32', bg: 'rgba(46,125,50,0.1)' },
   stale_activity: { icon: 'AlarmClock', color: '#4a8fa8', bg: 'rgba(74, 143, 168,0.1)' },
+  // A9 — alerte poussée à partir d'une AIRecommendation CRITIQUE/ÉLEVÉE
+  // nouvellement détectée (App\Console\Commands\ScanProjectPredictions).
+  ai_suggestion: { icon: 'Sparkles', color: '#16215a', bg: 'rgba(136,69,49,0.1)' },
 }
 const typeMeta = (type) => typeMetaMap[type] || { icon: 'Bell', color: '#8a9099', bg: '#ffffff' }
 

@@ -237,6 +237,8 @@ Route::middleware(['auth:sanctum', 'abilities:*', 'password.changed', 'onboardin
         // ========== COMMENTS (project-level) ==========
         Route::get('/{project}/comments', [CommentController::class, 'forProject']);
         Route::post('/{project}/comments', [CommentController::class, 'storeForProject']);
+        // A1 — climat bénéficiaires (analyse de sentiment).
+        Route::get('/{project}/comments/sentiment-summary', [CommentController::class, 'sentimentSummary']);
 
         // ========== KPIs (nested) ==========
         Route::prefix('{project}/kpis')->group(function () {
@@ -244,6 +246,8 @@ Route::middleware(['auth:sanctum', 'abilities:*', 'password.changed', 'onboardin
             Route::post('/', [KPIController::class, 'store']);
             Route::get('/suggestions', [KPIController::class, 'suggestions']);
             Route::post('/generate-suggestions', [KPIController::class, 'generateSuggestions']);
+            // A2 — extraction automatique d'indicateurs depuis du texte libre.
+            Route::get('/extraction-suggestions', [KPIController::class, 'extractionSuggestions']);
             Route::put('/{kpi}', [KPIController::class, 'update']);
             Route::post('/{kpi}/measures', [KPIController::class, 'addMeasure']);
             Route::post('/{kpi}/measures/{measure}/breakdowns', [KPIController::class, 'addMeasureBreakdowns']);
@@ -260,11 +264,15 @@ Route::middleware(['auth:sanctum', 'abilities:*', 'password.changed', 'onboardin
             Route::put('/budgets/{budget}', [FinanceController::class, 'updateBudget']);
             Route::get('/summary', [FinanceController::class, 'summary']);
             Route::get('/monthly-series', [FinanceController::class, 'monthlySeries']);
+            // Plan §F — burn-rate mensuel PAR ligne (pas juste global).
+            Route::get('/budgets/{budget}/monthly-burn-rate', [FinanceController::class, 'monthlyBurnRate']);
             // Plan §B.5 — TEF/TEB/burn rate/IPC : indicateurs S&E hybrides
             // finance × avancement physique.
             Route::get('/indicators', [FinanceController::class, 'indicators']);
             Route::get('/expenses', [FinanceController::class, 'expenses']);
             Route::post('/budgets/{budget}/expenses', [FinanceController::class, 'submitExpense']);
+            // Step 1 of 2 — coordinator's opportunity approval (ExpensePolicy::approve).
+            Route::put('/expenses/{expense}/approve', [FinanceController::class, 'approveExpense']);
             Route::put('/expenses/{expense}/validate', [FinanceController::class, 'validateExpense']);
             Route::put('/expenses/{expense}/reject', [FinanceController::class, 'rejectExpense']);
             // Plan §6.2 — pièces jointes multiples sur une dépense.
@@ -275,6 +283,9 @@ Route::middleware(['auth:sanctum', 'abilities:*', 'password.changed', 'onboardin
             Route::put('/reallocations/{reallocation}', [FinanceController::class, 'decideReallocation']);
             Route::get('/suggestions', [FinanceController::class, 'budgetSuggestions']);
             Route::post('/generate-suggestions', [FinanceController::class, 'generateBudgetSuggestions']);
+            // B/C — OCR de facture : lit la photo, ne rien enregistrer — la
+            // soumission de dépense reste un acte explicite et distinct.
+            Route::post('/invoices/extract', [FinanceController::class, 'extractInvoice']);
         });
 
         // ========== JOURNAUX DE TRÉSORERIE (nested) — Plan §B.8 ==========
@@ -290,6 +301,7 @@ Route::middleware(['auth:sanctum', 'abilities:*', 'password.changed', 'onboardin
             Route::get('/forms', [FieldController::class, 'listForms']);
             Route::post('/forms', [FieldController::class, 'storeForm']);
             Route::get('/forms/{form}', [FieldController::class, 'showForm']);
+            Route::put('/forms/{form}', [FieldController::class, 'updateForm']);
             Route::post('/forms/{form}/submit', [FieldController::class, 'submitData']);
             Route::get('/forms/{form}/submissions', [FieldController::class, 'getSubmissions']);
             // Project-wide (all forms), manager-only — backs the flagged-submissions review screen.
@@ -338,6 +350,9 @@ Route::middleware(['auth:sanctum', 'abilities:*', 'password.changed', 'onboardin
             Route::delete('/{goal}', [GoalController::class, 'destroy']);
             Route::put('/{goal}/activities', [GoalController::class, 'syncActivities']);
             Route::put('/{goal}/kpis', [GoalController::class, 'syncKpis']);
+            // Plan §I — suggestions IA d'activités depuis cet objectif.
+            Route::get('/{goal}/activity-suggestions', [GoalController::class, 'activitySuggestions']);
+            Route::post('/{goal}/generate-activity-suggestions', [GoalController::class, 'generateActivitySuggestions']);
         });
 
         // ========== RISKS (nested under project) ==========
@@ -345,8 +360,12 @@ Route::middleware(['auth:sanctum', 'abilities:*', 'password.changed', 'onboardin
             Route::get('/', [RiskController::class, 'index']);
             Route::post('/', [RiskController::class, 'store']);
             Route::get('/summary', [RiskController::class, 'summary']);
+            Route::get('/score-history', [RiskController::class, 'scoreHistory']);
             Route::get('/suggestions', [RiskController::class, 'suggestions']);
             Route::post('/generate-suggestions', [RiskController::class, 'generateSuggestions']);
+            // Module 3 — cartes de recommandation (mesures déjà éprouvées sur
+            // un risque similaire) en attente de décision du coordinateur.
+            Route::get('/mitigation-recommendations', [RiskController::class, 'mitigationRecommendations']);
         });
 
         // ========== ASSUMPTIONS (nested under project) — §5.4 ==========
@@ -372,6 +391,14 @@ Route::middleware(['auth:sanctum', 'abilities:*', 'password.changed', 'onboardin
             Route::post('/{projectFunder}/tranches', [FunderController::class, 'storeTranche']);
             Route::put('/{projectFunder}/tranches/{tranche}', [FunderController::class, 'updateTranche']);
             Route::delete('/{projectFunder}/tranches/{tranche}', [FunderController::class, 'destroyTranche']);
+            // Plan comptable imposé par le bailleur — catalogue de codes suggérés.
+            Route::get('/{projectFunder}/account-codes', [FunderController::class, 'accountCodes']);
+            Route::post('/{projectFunder}/account-codes', [FunderController::class, 'storeAccountCode']);
+            Route::delete('/{projectFunder}/account-codes/{accountCode}', [FunderController::class, 'destroyAccountCode']);
+            // Plan §D — règles d'éligibilité bailleur (jamais bloquantes).
+            Route::get('/{projectFunder}/eligibility-rules', [FunderController::class, 'eligibilityRules']);
+            Route::post('/{projectFunder}/eligibility-rules', [FunderController::class, 'storeEligibilityRule']);
+            Route::delete('/{projectFunder}/eligibility-rules/{eligibilityRule}', [FunderController::class, 'destroyEligibilityRule']);
         });
     });
 
@@ -387,6 +414,9 @@ Route::middleware(['auth:sanctum', 'abilities:*', 'password.changed', 'onboardin
         Route::get('/{risk}', [RiskController::class, 'show']);
         Route::put('/{risk}', [RiskController::class, 'update']);
         Route::delete('/{risk}', [RiskController::class, 'destroy']);
+        // Module 3 — « Souhaitez-vous appliquer cette mesure ? » : oui / non.
+        Route::post('/{risk}/apply-recommendation', [RiskController::class, 'applyRecommendation']);
+        Route::post('/{risk}/dismiss-recommendation', [RiskController::class, 'dismissRecommendation']);
     });
 
     // Comment delete operates on the comment itself (project scoping enforced in controller)
@@ -413,6 +443,18 @@ Route::middleware(['auth:sanctum', 'abilities:*', 'password.changed', 'onboardin
     Route::prefix('kpi-suggestions')->group(function () {
         Route::post('/{suggestion}/accept', [KPIController::class, 'acceptSuggestion']);
         Route::post('/{suggestion}/reject', [KPIController::class, 'rejectSuggestion']);
+    });
+
+    // Activity suggestion accept/reject operate on the suggestion itself (project scoping enforced in controller)
+    Route::prefix('activity-suggestions')->group(function () {
+        Route::post('/{suggestion}/accept', [GoalController::class, 'acceptActivitySuggestion']);
+        Route::post('/{suggestion}/reject', [GoalController::class, 'rejectActivitySuggestion']);
+    });
+
+    // A2 — extraction automatique d'indicateurs depuis du texte libre (distinct des kpi-suggestions ci-dessus).
+    Route::prefix('kpi-extraction-suggestions')->group(function () {
+        Route::post('/{suggestion}/accept', [KPIController::class, 'acceptExtractionSuggestion']);
+        Route::post('/{suggestion}/reject', [KPIController::class, 'rejectExtractionSuggestion']);
     });
 
     // ========== BATCH SYNC (for offline support) ==========

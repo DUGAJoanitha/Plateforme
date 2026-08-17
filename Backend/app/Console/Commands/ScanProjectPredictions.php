@@ -5,6 +5,7 @@ namespace App\Console\Commands;
 use App\Models\AIRecommendation;
 use App\Models\Project;
 use App\Services\AIService;
+use App\Services\NotificationService;
 use Illuminate\Console\Command;
 
 /**
@@ -38,9 +39,44 @@ class ScanProjectPredictions extends Command
 
     protected $description = "Recalcule automatiquement le score de risque des projets et génère des recommandations stratégiques chiffrées (prévision des retards, réduction budgétaire, KPI hors trajectoire)";
 
-    public function __construct(private readonly AIService $aiService)
-    {
+    public function __construct(
+        private readonly AIService $aiService,
+        private readonly NotificationService $notifications,
+    ) {
         parent::__construct();
+    }
+
+    /**
+     * A9 — "flux d'alertes Smart" : recommendations were previously pull-only
+     * (a user had to open AiInsightsPanel to see them). Pushes a notification
+     * the moment a CRITICAL/HIGH recommendation is genuinely NEW — not on
+     * every daily re-run of an already-known, still-unresolved one, which
+     * would just spam the same alert every night until someone acts on it.
+     * wasRecentlyCreated is Eloquent's own flag: true only for the create()
+     * branch of AIRecommendation::upsertFor(), false for its update() branch.
+     */
+    private function notifyIfNewAndSevere(Project $project, AIRecommendation $recommendation, string $title, string $description): void
+    {
+        if (!$recommendation->wasRecentlyCreated || !in_array($this->priorityOf($recommendation), ['CRITICAL', 'HIGH'], true)) {
+            return;
+        }
+
+        $this->notifications->notifyOrgRoles(
+            $project,
+            ['coordinator', 'se_manager'],
+            'ai_suggestion',
+            $title,
+            $description,
+            "/projects/{$project->id}?tab=predictions",
+            ['project_id' => $project->id, 'recommendation_id' => $recommendation->id]
+        );
+    }
+
+    private function priorityOf(AIRecommendation $recommendation): ?string
+    {
+        $content = json_decode($recommendation->content, true);
+
+        return isset($content['priority']) ? strtoupper($content['priority']) : null;
     }
 
     public function handle(): int
@@ -72,7 +108,7 @@ class ScanProjectPredictions extends Command
         $headline = $this->aiService->describeFailureRisk($result['risk_score'], $result['risk_level']);
 
         if ($headline) {
-            AIRecommendation::upsertFor(
+            $recommendation = AIRecommendation::upsertFor(
                 $project,
                 'general_insight',
                 'failure_risk',
@@ -82,6 +118,7 @@ class ScanProjectPredictions extends Command
                 $result['risk_level'],
                 0.85
             );
+            $this->notifyIfNewAndSevere($project, $recommendation, 'Risque d\'échec du projet élevé', $headline);
         } else {
             AIRecommendation::resolveFor($project, 'failure_risk', null);
         }
@@ -101,16 +138,18 @@ class ScanProjectPredictions extends Command
                 continue;
             }
 
-            AIRecommendation::upsertFor(
+            $description = "L'activité \"{$activity->name}\" avance à {$forecast['progress_pct']}% alors que {$forecast['elapsed_pct']}% de son délai est déjà écoulé — accélérer pour éviter un retard.";
+            $recommendation = AIRecommendation::upsertFor(
                 $project,
                 'activity_delay',
                 'forecasted_delay',
                 $activity->id,
                 'Retard prévisible',
-                "L'activité \"{$activity->name}\" avance à {$forecast['progress_pct']}% alors que {$forecast['elapsed_pct']}% de son délai est déjà écoulé — accélérer pour éviter un retard.",
+                $description,
                 'HIGH',
                 0.7
             );
+            $this->notifyIfNewAndSevere($project, $recommendation, 'Retard prévisible détecté', $description);
             $count++;
         }
 
@@ -129,18 +168,20 @@ class ScanProjectPredictions extends Command
                 continue;
             }
 
-            AIRecommendation::upsertFor(
+            $description = "Réduire les dépenses de \"{$budgetLine->category}\" de {$suggestion['reduction_pct']}% : "
+                . "au rythme actuel, la ligne atteindrait {$suggestion['projected_total']} d'ici la fin du projet, "
+                . "au-delà des {$budgetLine->allocated} alloués.";
+            $recommendation = AIRecommendation::upsertFor(
                 $project,
                 'budget_warning',
                 'budget_reduction',
                 $budgetLine->id,
                 'Réduction budgétaire suggérée',
-                "Réduire les dépenses de \"{$budgetLine->category}\" de {$suggestion['reduction_pct']}% : "
-                    . "au rythme actuel, la ligne atteindrait {$suggestion['projected_total']} d'ici la fin du projet, "
-                    . "au-delà des {$budgetLine->allocated} alloués.",
+                $description,
                 $suggestion['reduction_pct'] >= 20 ? 'CRITICAL' : 'HIGH',
                 0.75
             );
+            $this->notifyIfNewAndSevere($project, $recommendation, 'Alerte budgétaire', $description);
             $count++;
         }
 

@@ -4,6 +4,8 @@ namespace App\Http\Controllers\Api;
 
 use App\Concerns\AuthorizesOrganisation;
 use App\Http\Resources\CommentResource;
+use App\Jobs\AnalyzeCommentSentimentJob;
+use App\Jobs\ExtractKpiFromCommentJob;
 use App\Models\Activity;
 use App\Models\Comment;
 use App\Models\Project;
@@ -53,6 +55,9 @@ class CommentController extends \App\Http\Controllers\Controller
             ->pluck('author_id');
 
         $this->notifyThread($comment, $project, "/projects/{$project->id}#comments", $priorAuthorIds);
+        AnalyzeCommentSentimentJob::dispatch($comment->id);
+        // A2 — uniquement les commentaires de projet (pas d'activité), voir ExtractKpiFromCommentJob.
+        ExtractKpiFromCommentJob::dispatch($comment->id);
 
         return response()->json(['message' => 'Commentaire ajouté', 'data' => new CommentResource($comment)], 201);
     }
@@ -89,8 +94,49 @@ class CommentController extends \App\Http\Controllers\Controller
         }
 
         $this->notifyThread($comment, $project, "/projects/{$project->id}", $priorAuthorIds);
+        AnalyzeCommentSentimentJob::dispatch($comment->id);
 
         return response()->json(['message' => 'Commentaire ajouté', 'data' => new CommentResource($comment)], 201);
+    }
+
+    /**
+     * A1 — "Climat bénéficiaires" : répartition du sentiment des
+     * commentaires des 30 derniers jours + extraits représentatifs des
+     * retours négatifs/tendus (ceux qui méritent une attention). Les
+     * commentaires pas encore analysés (job pas encore passé) sont
+     * simplement absents du décompte, jamais comptés comme "neutral" par défaut.
+     */
+    public function sentimentSummary(Project $project): JsonResponse
+    {
+        $this->authorizeProject($project);
+
+        $recent = $project->comments()
+            ->whereNotNull('sentiment')
+            ->where('created_at', '>=', now()->subDays(30))
+            ->get();
+
+        $counts = ['positive' => 0, 'neutral' => 0, 'negative' => 0, 'tense' => 0];
+        foreach ($recent as $comment) {
+            $counts[$comment->sentiment]++;
+        }
+
+        $needsAttention = $recent->whereIn('sentiment', ['negative', 'tense'])
+            ->sortByDesc('created_at')
+            ->take(5)
+            ->load('author:id,name')
+            ->map(fn (Comment $c) => [
+                'id' => $c->id,
+                'sentiment' => $c->sentiment,
+                'excerpt' => \Illuminate\Support\Str::limit($c->content, 140),
+                'author' => $c->author?->name,
+                'created_at' => $c->created_at,
+            ])->values();
+
+        return response()->json(['data' => [
+            'counts' => $counts,
+            'total_analyzed' => $recent->count(),
+            'needs_attention' => $needsAttention,
+        ]]);
     }
 
     public function destroy(Request $request, Comment $comment): JsonResponse

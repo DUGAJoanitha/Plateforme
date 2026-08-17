@@ -6,6 +6,7 @@ use App\Concerns\AuthorizesOrganisation;
 use App\Exceptions\ProjectTypeRequiredException;
 use App\Http\Controllers\Controller;
 use App\Jobs\GenerateBudgetSuggestionsJob;
+use App\Models\Activity;
 use App\Models\BudgetLine;
 use App\Models\BudgetReallocationRequest;
 use App\Models\BudgetSuggestion;
@@ -15,6 +16,7 @@ use App\Models\FinancialAuditLog;
 use App\Models\Project;
 use App\Models\User;
 use App\Services\AIService;
+use App\Services\FunderEligibilityService;
 use App\Services\NotificationService;
 use App\Support\Currencies;
 use Illuminate\Http\JsonResponse;
@@ -83,16 +85,75 @@ class FinanceController extends Controller
             'alert_threshold' => 'nullable|numeric|between:0,100',
             // Plan §B.9 — code comptable libre, optionnel.
             'account_code' => 'nullable|string|max:20',
+            // A3 — fourchette de coût unitaire plausible + KPI d'unités
+            // livrées, pour le rapprochement finance <-> terrain (détecteur
+            // d'incohérence). Optionnel : sans ça, pas de détection possible
+            // pour cette ligne, jamais bloquant.
+            'expected_unit_cost_min' => 'nullable|numeric|min:0',
+            'expected_unit_cost_max' => 'nullable|numeric|min:0|gte:expected_unit_cost_min',
+            'unit_kpi_id' => ['nullable', 'integer', Rule::exists('kpis', 'id')->where('project_id', $project->id)],
+            // Hiérarchie Objectif -> Activité -> Ligne budgétaire : le
+            // comptable peut, à la création, directement rattacher les
+            // activités qui piocheront dans cette ligne (Activity.budget_line_id
+            // existait déjà côté activité — ceci n'ajoute que la direction
+            // inverse, sans changer la relation elle-même).
+            'activity_ids' => 'nullable|array',
+            'activity_ids.*' => ['integer', Rule::exists('activities', 'id')->where('project_id', $project->id)],
         ]);
 
+        $activityIds = $validated['activity_ids'] ?? [];
+        unset($validated['activity_ids']);
         $validated['enforce_hard_cap'] = $request->boolean('enforce_hard_cap');
 
         $budget = $project->budgetLines()->create($validated)->refresh();
+
+        if (!empty($activityIds)) {
+            Activity::whereIn('id', $activityIds)->update(['budget_line_id' => $budget->id]);
+            $this->notifyBudgetLineLinked($project, $budget, $activityIds);
+        }
 
         return response()->json([
             'message' => 'Budget line created',
             'data' => $budget,
         ], 201);
+    }
+
+    /**
+     * A field agent previously had no way to learn a budget had been
+     * allocated to their own activity short of opening the finance module
+     * themselves — notifies whoever is actually responsible/assigned on
+     * each newly-linked activity, plus the project's oversight roles
+     * (coordinator/se_manager), the same "project team" approximation
+     * NotificationService::notifyOrgRoles already uses elsewhere.
+     */
+    private function notifyBudgetLineLinked(Project $project, BudgetLine $budget, array $activityIds): void
+    {
+        $activities = Activity::whereIn('id', $activityIds)->with('responsible', 'assignees')->get();
+
+        foreach ($activities as $activity) {
+            $agentsForThisActivity = collect([$activity->responsible, ...$activity->assignees])->filter()->unique('id');
+            foreach ($agentsForThisActivity as $agent) {
+                $this->notifications->notifyUser(
+                    $agent,
+                    'system_message',
+                    'Budget alloué à votre activité',
+                    "La ligne budgétaire \"{$budget->category}\" ({$budget->allocated} FCFA) a été allouée à votre activité \"{$activity->name}\".",
+                    "/field?project={$project->id}",
+                    ['budget_line_id' => $budget->id, 'activity_id' => $activity->id, 'project_id' => $project->id]
+                );
+            }
+        }
+
+        $activityNames = $activities->pluck('name')->implode(', ');
+        $this->notifications->notifyOrgRoles(
+            $project,
+            ['coordinator', 'se_manager'],
+            'system_message',
+            'Nouvelle ligne budgétaire allouée',
+            "La ligne \"{$budget->category}\" ({$budget->allocated} FCFA) a été allouée à : {$activityNames} ({$project->name}).",
+            "/finance?project={$project->id}&budget_line={$budget->id}",
+            ['budget_line_id' => $budget->id, 'project_id' => $project->id]
+        );
     }
 
     /**
@@ -112,6 +173,10 @@ class FinanceController extends Controller
 
         $validated = $request->validate([
             'enforce_hard_cap' => 'required|boolean',
+            // A3 — même paire optionnelle qu'à la création.
+            'expected_unit_cost_min' => 'sometimes|nullable|numeric|min:0',
+            'expected_unit_cost_max' => 'sometimes|nullable|numeric|min:0|gte:expected_unit_cost_min',
+            'unit_kpi_id' => ['sometimes', 'nullable', 'integer', Rule::exists('kpis', 'id')->where('project_id', $project->id)],
             // Plan §B.9 — code comptable libre, optionnel, sans rapport
             // avec le blocage budgétaire mais porté par la même route pour
             // éviter un endpoint dédié à un seul champ.
@@ -222,9 +287,43 @@ class FinanceController extends Controller
     }
 
     /**
+     * B/C — OCR de facture (pré-lecture, jamais une soumission). Reçoit une
+     * photo, renvoie le montant/fournisseur/date lus et une ligne budgétaire
+     * suggérée — rien n'est enregistré ici, l'utilisateur reste maître de
+     * corriger avant de soumettre réellement la dépense via submitExpense().
+     * Même rôle-cible que submitExpense() (ExpensePolicy::create) : c'est
+     * une aide à la saisie, pas une action financière en soi.
+     */
+    public function extractInvoice(Request $request, Project $project, AIService $aiService): JsonResponse
+    {
+        $this->authorizeProject($project);
+        $this->authorize('create', Expense::class);
+
+        $validated = $request->validate([
+            'photo' => 'required|file|mimes:jpg,jpeg,png|max:10240',
+        ]);
+
+        // Stored only long enough to hand a real path to the vision call —
+        // never attached to any Expense, never left behind after this
+        // request (the eventual real submission uploads its own proof_file
+        // separately, through submitExpense()).
+        $tempPath = $validated['photo']->store('invoice-scans-tmp', 'public');
+
+        try {
+            $result = $aiService->extractInvoiceData($tempPath, $project->budgetLines()->get(['id', 'category']));
+        } finally {
+            \Illuminate\Support\Facades\Storage::disk('public')->delete($tempPath);
+        }
+
+        return response()->json([
+            'data' => $result,
+        ]);
+    }
+
+    /**
      * Submit an expense
      */
-    public function submitExpense(Request $request, Project $project, BudgetLine $budget): JsonResponse
+    public function submitExpense(Request $request, Project $project, BudgetLine $budget, FunderEligibilityService $eligibility): JsonResponse
     {
         $this->authorizeProject($project);
         $this->authorize('create', Expense::class);
@@ -296,9 +395,12 @@ class FinanceController extends Controller
             $proofUrl = $request->file('proof_file')->store('expenses', 'public');
         }
 
-        // Informational only: crossing this threshold never restricts or grants
-        // validation authority (that belongs solely to the accountant role) —
-        // it only decides whether the coordinator gets cc'd for information.
+        // Plan de séparation des tâches (ExpensePolicy) : crossing this
+        // threshold never restricts or grants approval authority (the
+        // coordinator approves every submission regardless of amount) — it
+        // only decides whether the accountant gets an early, informational
+        // heads-up before the expense even reaches them, so a large payment
+        // isn't a surprise once the coordinator has approved it.
         $threshold = $project->organisation->getExpenseValidationThreshold();
         $requiresCoordinatorNotification = $validated['amount'] >= $threshold;
 
@@ -316,12 +418,21 @@ class FinanceController extends Controller
             'requires_coordinator_notification' => $requiresCoordinatorNotification,
         ])->refresh();
 
+        // Plan §D — règles d'éligibilité bailleur : jamais bloquant, juste
+        // une alerte que le comptable voit avant de payer.
+        $eligibilityWarnings = $eligibility->evaluate($project, (float) $validated['amount'], $validated['description']);
+        if (!empty($eligibilityWarnings)) {
+            $expense->update(['eligibility_warnings' => $eligibilityWarnings]);
+        }
+
+        // Step 1 of 2 (ExpensePolicy::approve) — the coordinator is the
+        // first actor now, not the accountant.
         $this->notifications->notifyOrgRoles(
             $project,
-            ['accountant'],
+            ['coordinator'],
             'budget_alert',
-            'Nouvelle dépense à valider',
-            "Une dépense de {$expense->amount} sur \"{$budget->category}\" ({$project->name}) est en attente de votre validation.",
+            "Nouvelle dépense à approuver",
+            "Une dépense de {$expense->amount} sur \"{$budget->category}\" ({$project->name}) est en attente de votre approbation d'opportunité.",
             "/finance?project={$project->id}&budget_line={$budget->id}",
             ['expense_id' => $expense->id, 'project_id' => $project->id]
         );
@@ -329,11 +440,11 @@ class FinanceController extends Controller
         if ($requiresCoordinatorNotification) {
             $this->notifications->notifyOrgRoles(
                 $project,
-                ['coordinator'],
+                ['accountant'],
                 'budget_alert',
                 'Dépense notable soumise (pour information)',
                 "Une dépense de {$expense->amount} sur \"{$budget->category}\" ({$project->name}) dépasse le seuil de {$threshold}. "
-                    .'Ceci est une information : seul le comptable peut la valider ou la rejeter.',
+                    .'Ceci est une information : elle doit encore être approuvée par le coordinateur avant de vous revenir pour paiement.',
                 "/finance?project={$project->id}&budget_line={$budget->id}",
                 ['expense_id' => $expense->id, 'project_id' => $project->id]
             );
@@ -352,12 +463,70 @@ class FinanceController extends Controller
             );
         }
 
+        // Plan §H — second, higher informational threshold: purely a
+        // courtesy heads-up to the org's direction (super_admin), same
+        // non-blocking pattern as the accountant's own threshold above.
+        // Never a new approval step, never touches ExpensePolicy.
+        $directorThreshold = $project->organisation->getExpenseDirectorAlertThreshold();
+        if ($directorThreshold !== null && $validated['amount'] >= $directorThreshold) {
+            $this->notifications->notifyOrgRoles(
+                $project,
+                ['super_admin'],
+                'budget_alert',
+                'Dépense de montant élevé soumise (pour information)',
+                "Une dépense de {$expense->amount} sur \"{$budget->category}\" ({$project->name}) dépasse le seuil de {$directorThreshold} FCFA. "
+                    .'Ceci est une information : le workflow d\'approbation habituel (coordinateur puis comptable) suit son cours normalement.',
+                "/finance?project={$project->id}&budget_line={$budget->id}",
+                ['expense_id' => $expense->id, 'project_id' => $project->id]
+            );
+        }
+
         $this->logFinancialAction($expense, 'submitted', $request->user());
 
         return response()->json([
             'message' => 'Expense submitted for validation',
             'data' => $expense,
         ], 201);
+    }
+
+    /**
+     * Step 1 of 2 — coordinator's opportunity approval (ExpensePolicy::approve).
+     * Never touches budget_lines.spent (that only happens at validateExpense(),
+     * when the accountant actually pays) — this is purely a workflow gate.
+     */
+    public function approveExpense(Request $request, Project $project, Expense $expense): JsonResponse
+    {
+        $this->authorizeProject($project);
+        if ($expense->budgetLine->project_id !== $project->id) {
+            abort(404);
+        }
+        // A specific message here (instead of falling through to the
+        // policy's generic 403) so the coordinator understands *why* —
+        // this isn't a permissions gap, the whole point of the 2-step
+        // workflow is that the person who asked for the money can't also
+        // be the one who says the request is legitimate.
+        if ($request->user()->role === 'coordinator' && $expense->submitted_by === $request->user()->id) {
+            abort(403, "Vous avez soumis cette dépense vous-même — un autre coordinateur doit valider son opportunité.");
+        }
+        $this->authorize('approve', $expense);
+
+        $expense->approve($request->user());
+        $this->logFinancialAction($expense, 'coordinator_approved', $request->user());
+
+        $this->notifications->notifyOrgRoles(
+            $project,
+            ['accountant'],
+            'budget_alert',
+            'Dépense approuvée — en attente de paiement',
+            "La dépense de {$expense->amount} sur \"{$expense->budgetLine->category}\" ({$project->name}) a été approuvée par le coordinateur et attend votre validation finale.",
+            "/finance?project={$project->id}&budget_line={$expense->budget_line_id}",
+            ['expense_id' => $expense->id, 'project_id' => $project->id]
+        );
+
+        return response()->json([
+            'message' => 'Expense approved — awaiting accountant validation',
+            'data' => $expense,
+        ]);
     }
 
     /**
@@ -447,6 +616,9 @@ class FinanceController extends Controller
         if ($expense->budgetLine->project_id !== $project->id) {
             abort(404);
         }
+        if ($request->user()->role === 'coordinator' && $expense->submitted_by === $request->user()->id) {
+            abort(403, "Vous avez soumis cette dépense vous-même — un autre coordinateur doit statuer sur son opportunité.");
+        }
         $this->authorize('reject', $expense);
 
         $validated = $request->validate([
@@ -482,20 +654,40 @@ class FinanceController extends Controller
         $this->authorizeProject($project);
         $this->authorize('viewAny', Expense::class);
 
+        $role = $request->user()->role;
+        // partner (Bailleur) only ever sees paid/validated expenses — never
+        // the in-flight approval queue. Forced regardless of any ?status
+        // the client sends, not just defaulted, since exposing pending
+        // internal workflow state to a funder isn't a filter choice.
+        $canSeeAttachmentFiles = in_array($role, ['accountant', 'super_admin', 'partner'], true);
+        // Plan §E — file_hash rides along only for the roles that also get
+        // the duplicate-attachment check below; partner sees attachment
+        // URLs too but has no business seeing internal fraud-control hashes.
+        $canSeeDuplicateWarnings = in_array($role, ['accountant', 'super_admin'], true);
+        $attachmentColumns = match (true) {
+            $canSeeDuplicateWarnings => 'attachments:id,expense_id,file_path,file_hash,type,original_name',
+            $canSeeAttachmentFiles => 'attachments:id,expense_id,file_path,type,original_name',
+            default => 'attachments:id,expense_id',
+        };
+
         $query = Expense::whereHas('budgetLine', fn ($q) => $q->where('project_id', $project->id))
             // allocated/spent included so the frontend can flag, live, a
             // pending expense that would exceed the line's current balance.
             ->with(['budgetLine:id,category,project_id,allocated,spent', 'submitter:id,name', 'validator:id,name',
-                // Plan §6.1/6.2 — activité associée + nombre de pièces jointes.
-                'activity:id,name,status', 'attachments:id,expense_id']);
+                'coordinatorApprover:id,name',
+                // Plan §6.1/6.2 — activité associée + pièces jointes (URL
+                // complète pour comptable/super_admin/bailleur, id seul sinon).
+                'activity:id,name,status', $attachmentColumns]);
 
         // A field agent only ever sees their own submitted expenses — never
         // the full project ledger a coordinator/se_manager/accountant sees.
-        if ($request->user()->role === 'field_agent') {
+        if ($role === 'field_agent') {
             $query->where('submitted_by', $request->user()->id);
         }
 
-        if ($request->filled('status')) {
+        if ($role === 'partner') {
+            $query->where('status', 'validated');
+        } elseif ($request->filled('status')) {
             $query->where('status', $request->string('status'));
         }
         if ($request->filled('budget_line_id')) {
@@ -504,12 +696,63 @@ class FinanceController extends Controller
 
         $expenses = $query->latest()->get();
 
+        if (!$canSeeAttachmentFiles) {
+            // ExpenseAttachment::$appends always adds 'url' to the array (as
+            // null, once file_path itself isn't selected above) —
+            // makeHidden() is needed to drop the key entirely, not just null
+            // its value.
+            $expenses->each(fn (Expense $e) => $e->attachments->each->makeHidden('url'));
+        }
+
+        // Plan §E — un même reçu soumis deux fois comme justificatif (par
+        // erreur ou par fraude) est repéré par hash de fichier, jamais
+        // bloquant — juste une alerte que le comptable voit avant de payer.
+        // Comparé contre TOUTES les pièces jointes du projet, pas seulement
+        // celles de la page filtrée actuelle : un doublon reste un doublon
+        // même si l'autre dépense a un statut différent.
+        if ($canSeeDuplicateWarnings) {
+            $hashCounts = \App\Models\ExpenseAttachment::whereHas('expense.budgetLine', fn ($q) => $q->where('project_id', $project->id))
+                ->whereNotNull('file_hash')
+                ->selectRaw('file_hash, expense_id')
+                ->get()
+                ->groupBy('file_hash')
+                ->filter(fn ($rows) => $rows->pluck('expense_id')->unique()->count() > 1);
+
+            $expenses->each(function (Expense $expense) use ($hashCounts) {
+                $duplicateExpenseIds = $expense->attachments
+                    ->pluck('file_hash')
+                    ->filter()
+                    ->flatMap(fn ($hash) => $hashCounts->get($hash, collect())->pluck('expense_id'))
+                    ->unique()
+                    ->reject(fn ($id) => $id === $expense->id);
+
+                if ($duplicateExpenseIds->isNotEmpty()) {
+                    $expense->duplicate_attachment_warning = 'Une pièce jointe de cette dépense a déjà été soumise sur une autre dépense de ce projet — vérifiez qu\'il ne s\'agit pas du même justificatif réutilisé.';
+                }
+            });
+        }
+
         // CDC: le coordinateur/responsable S&E voit les montants et alertes
-        // budgétaires, mais pas le détail des factures (justificatif) ni le
-        // motif détaillé (susceptible de nommer un prestataire) — réservés
-        // au comptable/super_admin.
-        if (in_array($request->user()->role, ['coordinator', 'se_manager'], true)) {
-            $expenses->each->makeHidden(['proof_url', 'description']);
+        // budgétaires, mais pas le détail des factures (justificatif) — le
+        // motif détaillé reste caché une fois la décision prise (validée/
+        // rejetée/déjà approuvée) mais DOIT rester visible tant que la
+        // dépense est encore 'pending' : c'est justement ce que le
+        // coordinateur doit lire pour juger l'opportunité opérationnelle
+        // (ExpensePolicy::approve) — le cacher aussi sur ces lignes-là
+        // rendrait sa propre étape d'approbation impossible à exercer
+        // sérieusement.
+        if (in_array($role, ['coordinator', 'se_manager'], true)) {
+            $expenses->each(function (Expense $expense) {
+                $hidden = $expense->status === 'pending' ? ['proof_url'] : ['proof_url', 'description'];
+                $expense->makeHidden($hidden);
+            });
+        }
+
+        // Plan §D — alertes d'éligibilité bailleur : un signal de contrôle
+        // interne pour le comptable/coordinateur, jamais montré au
+        // soumetteur (field_agent) ni au bailleur lui-même.
+        if (in_array($role, ['field_agent', 'partner'], true)) {
+            $expenses->each(fn (Expense $e) => $e->makeHidden('eligibility_warnings'));
         }
 
         return response()->json(['data' => $expenses]);
@@ -527,14 +770,15 @@ class FinanceController extends Controller
         $totalAllocated = $budgets->sum('allocated');
         $totalSpent = $budgets->sum('spent');
 
-        // Plan §B.4 — "Fonds engagés" (pending, pas encore décaissés), une
-        // seule requête groupée plutôt qu'un N+1 par ligne budgétaire.
+        // Plan §B.4 — "Fonds engagés" (pending + coordinator_approved, pas
+        // encore décaissés — voir BudgetLine::getCommitted()), une seule
+        // requête groupée plutôt qu'un N+1 par ligne budgétaire.
         // Plan §B.7 — amount_in_reference_currency si connu ; sinon amount
         // brut si la dépense n'a pas de devise propre (déjà en devise de
         // référence, ou créée avant ce champ) ; NULL (ignoré par SUM) pour
         // une dépense en devise étrangère sans taux confirmé.
         $committedByLine = Expense::whereIn('budget_line_id', $budgets->pluck('id'))
-            ->where('status', 'pending')
+            ->whereIn('status', ['pending', 'coordinator_approved'])
             ->selectRaw('budget_line_id, SUM(COALESCE(amount_in_reference_currency, CASE WHEN currency IS NULL THEN amount END)) as total')
             ->groupBy('budget_line_id')
             ->pluck('total', 'budget_line_id');
@@ -620,7 +864,7 @@ class FinanceController extends Controller
         $allocated = (float) $budgets->sum('allocated');
         $spent = (float) $budgets->sum('spent');
         $committed = (float) Expense::whereIn('budget_line_id', $budgets->pluck('id'))
-            ->where('status', 'pending')
+            ->whereIn('status', ['pending', 'coordinator_approved'])
             ->selectRaw('SUM(COALESCE(amount_in_reference_currency, CASE WHEN currency IS NULL THEN amount END)) as total')
             ->value('total');
 
@@ -629,8 +873,9 @@ class FinanceController extends Controller
         $tefPercent = $allocated > 0 ? round(($spent / $allocated) * 100, 1) : 0.0;
 
         // TEB — Taux d'Engagement Budgétaire : part du budget déjà engagée
-        // OU décaissée (jamais double-comptée : 'pending' + 'validated' sont
-        // par construction mutuellement exclusifs sur une même dépense).
+        // OU décaissée (jamais double-comptée : 'pending'/'coordinator_approved'
+        // et 'validated' sont par construction mutuellement exclusifs sur une
+        // même dépense).
         $tebPercent = $allocated > 0 ? round((($committed + $spent) / $allocated) * 100, 1) : 0.0;
 
         // Burn rate mensuel + projection d'épuisement, à partir du début du projet.
@@ -727,6 +972,64 @@ class FinanceController extends Controller
     }
 
     /**
+     * GET /api/v1/projects/{project}/finance/budgets/{budget}/monthly-burn-rate
+     * Plan §F — même principe que monthlySeries() ci-dessus (fenêtre glissante
+     * de 12 mois sur les dépenses validées), mais scopé à UNE SEULE ligne
+     * budgétaire : le burn-rate global du projet peut sembler sain alors
+     * qu'une ligne précise dérape (ex. carburant qui explose en saison des
+     * pluies pendant qu'une autre ligne reste sous-consommée). La projection
+     * d'épuisement se base sur la moyenne mensuelle observée dans la fenêtre,
+     * pas sur tout l'historique du projet — un rythme récent est plus
+     * pertinent qu'une moyenne diluée depuis le lancement.
+     */
+    public function monthlyBurnRate(Project $project, BudgetLine $budget): JsonResponse
+    {
+        $this->authorizeProject($project);
+        abort_if($budget->project_id !== $project->id, 404);
+        $this->authorize('viewSummary', BudgetLine::class);
+
+        $monthStart = now()->startOfMonth();
+        $windowStart = $monthStart->copy()->subMonths(11);
+
+        $validatedByMonth = $budget->expenses()
+            ->where('status', 'validated')
+            ->whereNotNull('validated_at')
+            ->where('validated_at', '>=', $windowStart)
+            ->get()
+            ->groupBy(fn (Expense $e) => $e->validated_at->format('Y-m'));
+
+        $months = collect(range(0, 11))->map(fn ($i) => $monthStart->copy()->subMonths(11 - $i)->format('Y-m'));
+
+        $monthly = $months->map(fn ($month) => [
+            'month' => $month,
+            'amount' => round((float) $validatedByMonth->get($month, collect())
+                ->sum(fn (Expense $e) => (float) ($e->amount_in_reference_currency ?? ($e->currency === null ? $e->amount : 0))), 2),
+        ])->values();
+
+        // Only months that actually have at least one validated expense
+        // count toward the average — a line spending nothing for its first
+        // 8 months shouldn't have its real burn rate diluted toward zero.
+        $activeMonths = $monthly->filter(fn ($m) => $m['amount'] > 0);
+        $averageMonthlyBurn = $activeMonths->isNotEmpty() ? round($activeMonths->avg('amount'), 2) : 0.0;
+
+        $balance = $budget->getBalance();
+        $projectedMonthsRemaining = $averageMonthlyBurn > 0 ? round($balance / $averageMonthlyBurn, 1) : null;
+        $projectedDepletionMonth = $projectedMonthsRemaining !== null
+            ? now()->addMonths((int) ceil($projectedMonthsRemaining))->format('Y-m')
+            : null;
+
+        return response()->json([
+            'data' => [
+                'monthly' => $monthly,
+                'average_monthly_burn' => $averageMonthlyBurn,
+                'balance' => $balance,
+                'projected_months_remaining' => $projectedMonthsRemaining,
+                'projected_depletion_month' => $projectedDepletionMonth,
+            ],
+        ]);
+    }
+
+    /**
      * POST /v1/projects/{project}/finance/expenses/{expense}/attachments
      * Plan §6.2 — pièces jointes multiples sur une dépense, en complément de
      * l'upload unique historique (proof_file) qui continue de fonctionner.
@@ -763,9 +1066,15 @@ class FinanceController extends Controller
         // Collection::load() n'existe pas sur une base Collection — on crée
         // d'abord, puis on re-lit via le query builder avec la relation.
         $ids = collect($validated['files'])->map(function ($file) use ($expense, $user, $type) {
+            // Plan §E — même mécanisme que FieldSubmission::photo_hashes,
+            // calculé avant le store() puisque getRealPath() ne survit pas
+            // au déplacement du fichier vers le disque public.
+            $hash = hash_file('sha256', $file->getRealPath());
+
             return ExpenseAttachment::create([
                 'expense_id' => $expense->id,
                 'file_path' => $file->store('expense-attachments', 'public'),
+                'file_hash' => $hash ?: null,
                 'type' => $type,
                 'original_name' => $file->getClientOriginalName(),
                 'uploaded_by' => $user->id,

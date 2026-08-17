@@ -24,6 +24,12 @@ class BudgetLine extends Model
         'enforce_hard_cap',
         // Plan §B.9 — code comptable libre, nullable.
         'account_code',
+        // A3 — fourchette de coût unitaire plausible, pour le rapprochement
+        // finance <-> terrain (voir App\Console\Commands\ScanDetectedRisks::
+        // detectFinanceOperationalGap()). NULL = pas de rapprochement possible.
+        'expected_unit_cost_min',
+        'expected_unit_cost_max',
+        'unit_kpi_id',
     ];
 
     protected $casts = [
@@ -31,6 +37,8 @@ class BudgetLine extends Model
         'spent' => 'decimal:2',
         'alert_threshold' => 'integer',
         'enforce_hard_cap' => 'boolean',
+        'expected_unit_cost_min' => 'decimal:2',
+        'expected_unit_cost_max' => 'decimal:2',
     ];
 
     /**
@@ -81,6 +89,16 @@ class BudgetLine extends Model
     }
 
     /**
+     * A3 — le KPI qui mesure "combien d'unités livrées" pour cette ligne
+     * (ex. "Personnes vaccinées"), utilisé pour le rapprochement finance <->
+     * terrain.
+     */
+    public function unitKpi(): BelongsTo
+    {
+        return $this->belongsTo(KPI::class, 'unit_kpi_id');
+    }
+
+    /**
      * Get remaining balance
      */
     public function getBalance(): float
@@ -95,6 +113,11 @@ class BudgetLine extends Model
      * `spent` ne bouge qu'à la validation par le comptable — voir
      * FinanceController::validateExpense()) ; ceci l'expose enfin comme un
      * chiffre à part, sans migration ni changement de l'enum `status`.
+     *
+     * 'coordinator_approved' (le coordinateur a validé l'opportunité, en
+     * attente du paiement comptable) compte aussi comme engagé — c'est même
+     * un engagement plus ferme que 'pending' puisque la dépense a déjà passé
+     * sa première approbation.
      */
     public function getCommitted(): float
     {
@@ -105,7 +128,7 @@ class BudgetLine extends Model
         // confirmé reste exclue (NULL, ignoré par SUM) tant que le comptable
         // ne l'a pas convertie à la validation.
         return (float) $this->expenses()
-            ->where('status', 'pending')
+            ->whereIn('status', ['pending', 'coordinator_approved'])
             ->selectRaw('SUM(COALESCE(amount_in_reference_currency, CASE WHEN currency IS NULL THEN amount END)) as total')
             ->value('total');
     }

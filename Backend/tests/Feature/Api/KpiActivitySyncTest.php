@@ -138,7 +138,9 @@ class KpiActivitySyncTest extends TestCase
         $expense = \App\Models\Expense::factory()->create([
             'budget_line_id' => $budgetLine->id,
             'amount' => 1500,
-            'status' => 'pending',
+            // Already past the coordinator's opportunity approval — see
+            // ExpensePolicy::validate, which requires this status.
+            'status' => 'coordinator_approved',
         ]);
 
         // Only an accountant may validate an expense (ExpensePolicy::validate).

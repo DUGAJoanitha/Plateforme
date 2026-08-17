@@ -287,7 +287,11 @@ class _FinanceScreenState extends State<FinanceScreen> {
     switch (status) {
       case 'validated':
         color = AppColors.brandTeal;
-        label = 'Validée';
+        label = 'Payée';
+        break;
+      case 'coordinator_approved':
+        color = AppColors.secondary;
+        label = 'Approuvée — en attente de paiement';
         break;
       case 'rejected':
         color = AppColors.error;
@@ -295,7 +299,7 @@ class _FinanceScreenState extends State<FinanceScreen> {
         break;
       default:
         color = AppColors.textSecondary;
-        label = 'En attente';
+        label = 'En attente d\'approbation';
     }
 
     return AppCard(

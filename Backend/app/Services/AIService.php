@@ -6,6 +6,7 @@ use App\Exceptions\ProjectTypeRequiredException;
 use App\Models\Activity;
 use App\Models\BudgetForecast;
 use App\Models\BudgetLine;
+use App\Models\Goal;
 use App\Models\KPI;
 use App\Models\Project;
 use App\Models\AIRecommendation;
@@ -23,10 +24,20 @@ class AIService
     protected string $model;
     protected bool $useMock;
 
+    /**
+     * Module 4 — microservice de détection d'objets (YOLOv8) optionnel, voir
+     * config/services.php. Volontairement indépendant de $provider/$useMock :
+     * un déploiement peut n'avoir QUE le détecteur (comptage + visages
+     * fiables, hors ligne, sans coût par appel) et aucune clé LLM, ou
+     * l'inverse.
+     */
+    protected ?string $detectorUrl;
+
     public function __construct()
     {
         $geminiKey = config('services.gemini.key', '');
         $openaiKey = config('services.openai.key', '');
+        $this->detectorUrl = config('services.vision.detector_url') ?: null;
 
         if (!empty($geminiKey)) {
             $this->provider = 'gemini';
@@ -56,6 +67,12 @@ class AIService
             'provider' => $this->provider,
             'model' => $this->model ?: null,
             'mock' => $this->useMock,
+            // Module 4 — un détecteur d'objets dédié (YOLOv8) change ce que
+            // le comptage de bénéficiaires et le floutage RGPD savent faire,
+            // indépendamment du fournisseur LLM : la page Paramètres doit
+            // pouvoir le dire. Jamais l'URL elle-même (infrastructure
+            // interne), seulement sa présence.
+            'object_detector' => $this->detectorUrl !== null,
         ];
     }
 
@@ -214,6 +231,267 @@ class AIService
     }
 
     /**
+     * A6 — brouillon de synthèse narrative pour un rapport (contexte,
+     * avancées, difficultés, perspectives), inséré en tête du rapport PDF
+     * généré (ReportGenerationService). Toujours marqué "brouillon — à
+     * relire" côté template, jamais envoyé au bailleur sans relecture
+     * humaine. Strictement contraint aux chiffres déjà calculés dans
+     * $stats/$difficulties — le prompt lui interdit explicitement d'inventer
+     * un chiffre qui n'y figure pas, même style de garde-fou que
+     * generateActivityReport()/buildActivityReportFacts() (jamais de fait
+     * inventé, seulement une reformulation d'un fait déjà calculé).
+     */
+    public function generateReportNarrative(Project $project, array $stats, array $difficulties): string
+    {
+        if ($this->useMock) {
+            return $this->mockReportNarrative($project, $stats, $difficulties);
+        }
+
+        $systemPrompt = "Tu rédiges le brouillon d'une synthèse de rapport d'avancement pour une ONG, à destination d'un bailleur. "
+            . "Rédige 3 à 4 paragraphes courts et professionnels : (1) contexte bref du projet, (2) avancées concrètes, "
+            . "(3) difficultés rencontrées s'il y en a, (4) perspectives. "
+            . "N'invente JAMAIS un chiffre, un fait ou une date qui n'est pas explicitement fourni dans les données ci-dessous — "
+            . "reformule et mets en contexte les chiffres fournis, ne calcule ni n'estime rien de nouveau. "
+            . 'Style factuel, jamais promotionnel ni exagéré.';
+
+        $payload = [
+            'project_name' => $project->name,
+            'stats' => $stats,
+            'difficulties' => $difficulties,
+        ];
+
+        $result = $this->callAI($systemPrompt, json_encode($payload, JSON_UNESCAPED_UNICODE), 700);
+
+        if ($result['failed']) {
+            return $this->mockReportNarrative($project, $stats, $difficulties);
+        }
+
+        return trim($result['response']);
+    }
+
+    /**
+     * Deterministic fallback (mock mode or a failed LLM call) — plain
+     * sentences built directly from $stats/$difficulties, same "never
+     * invent a fact" guarantee as the LLM path, just without the prose polish.
+     */
+    private function mockReportNarrative(Project $project, array $stats, array $difficulties): string
+    {
+        $paragraphs = [];
+
+        $paragraphs[] = "Le projet \"{$project->name}\" est actuellement réalisé à {$stats['progress_pct']}% "
+            . "(sur le plan physique) et a consommé {$stats['budget_pct']}% de son budget alloué.";
+
+        $paragraphs[] = "{$stats['kpi_on_track']} indicateur(s) sur {$stats['kpi_total']} suivent leur trajectoire cible.";
+
+        if ($stats['delayed_activities'] > 0 || !empty($difficulties)) {
+            $diffText = !empty($difficulties) ? implode(' ', $difficulties) : '';
+            $paragraphs[] = trim("{$stats['delayed_activities']} activité(s) accusent un retard à ce jour. {$diffText}");
+        } else {
+            $paragraphs[] = "Aucune activité en retard n'est signalée à ce jour.";
+        }
+
+        return implode("\n\n", $paragraphs);
+    }
+
+    /**
+     * A2 — extraction automatique d'indicateurs depuis un texte libre (ex.
+     * un commentaire "Nous avons distribué des kits à 45 femmes ce matin").
+     * Retourne UNIQUEMENT des suggestions à faire valider par un humain
+     * (KpiExtractionSuggestionController) — cette méthode elle-même n'écrit
+     * jamais dans kpi_measures. Ne considère QUE les KPI déjà définis pour
+     * ce projet ($kpis) — on ne devine jamais un indicateur qui n'existe pas.
+     *
+     * @param  \Illuminate\Support\Collection<int, KPI>  $kpis
+     * @return array<int, array{kpi_id:int, value:float, confidence:float, excerpt:string}>
+     */
+    public function extractKpiValues(string $text, \Illuminate\Support\Collection $kpis): array
+    {
+        if ($kpis->isEmpty()) {
+            return [];
+        }
+
+        if ($this->useMock) {
+            return $this->mockExtractKpiValues($text, $kpis);
+        }
+
+        $systemPrompt = "Tu extrais des valeurs chiffrées d'indicateurs depuis un texte libre écrit par une équipe terrain ONG. "
+            . "On te fournit le texte ET la liste EXACTE des indicateurs déjà définis pour ce projet (id, nom, unité). "
+            . "N'associe une valeur QU'à un indicateur de cette liste — n'invente jamais un indicateur qui n'y figure pas, "
+            . "et n'extrais une valeur que si le texte la mentionne clairement en rapport avec cet indicateur précis. "
+            . "Réponds STRICTEMENT en JSON, sans texte autour ni bloc de code, au format : "
+            . '{"extractions":[{"kpi_id":0,"value":0,"confidence":0.0,"excerpt":"..."}]}. '
+            . 'Tableau vide si rien de fiable à extraire — ne force jamais une extraction incertaine.';
+
+        $userContent = json_encode([
+            'texte' => $text,
+            'indicateurs_du_projet' => $kpis->map(fn (KPI $k) => ['id' => $k->id, 'nom' => $k->name, 'unite' => $k->unit])->values(),
+        ], JSON_UNESCAPED_UNICODE);
+
+        $result = $this->callAI($systemPrompt, $userContent, 400);
+        if ($result['failed']) {
+            return $this->mockExtractKpiValues($text, $kpis);
+        }
+
+        $decoded = json_decode($this->stripCodeFences($result['response']), true);
+        $extractions = $decoded['extractions'] ?? null;
+        if (!is_array($extractions)) {
+            return $this->mockExtractKpiValues($text, $kpis);
+        }
+
+        $validKpiIds = $kpis->pluck('id')->all();
+
+        return collect($extractions)
+            ->filter(fn ($e) => isset($e['kpi_id'], $e['value']) && in_array($e['kpi_id'], $validKpiIds, true))
+            ->map(fn ($e) => [
+                'kpi_id' => (int) $e['kpi_id'],
+                'value' => (float) $e['value'],
+                'confidence' => (float) ($e['confidence'] ?? 0.6),
+                'excerpt' => (string) ($e['excerpt'] ?? $text),
+            ])
+            ->values()
+            ->all();
+    }
+
+    /**
+     * Deterministic fallback: for each KPI-name keyword found in the text,
+     * claims the NEAREST numeric token (by word distance, either
+     * direction) — not just "any number that co-occurs somewhere nearby",
+     * which would misattribute "45 femmes et 30 hommes" (a real ambiguity
+     * a wide window alone can't resolve). If two keywords compete for the
+     * same number, the closer one wins.
+     */
+    private function mockExtractKpiValues(string $text, \Illuminate\Support\Collection $kpis): array
+    {
+        $stopwords = ['de', 'des', 'du', 'le', 'la', 'les', 'et', 'à', 'au', 'aux', 'un', 'une', 'ce', 'ces', 'ont', 'a', 'été', 'sont', 'pour', 'avec', 'dans', 'nous', 'avons', 'ont'];
+
+        $rawWords = preg_split('/\s+/u', trim($text)) ?: [];
+        $words = array_map(fn ($w) => mb_strtolower(preg_replace('/[^\p{L}\d]/u', '', $w)), $rawWords);
+
+        $numberPositions = [];
+        foreach ($words as $i => $w) {
+            if ($w !== '' && ctype_digit($w)) {
+                $numberPositions[$i] = (int) $w;
+            }
+        }
+        if (empty($numberPositions)) {
+            return [];
+        }
+
+        $claims = [];
+        foreach ($kpis as $kpi) {
+            $kpiWords = array_values(array_filter(
+                preg_split('/\s+/u', mb_strtolower(preg_replace('/[^\p{L}\s]/u', ' ', $kpi->name))) ?: [],
+                fn ($w) => mb_strlen($w) >= 4 && !in_array($w, $stopwords, true)
+            ));
+            if (empty($kpiWords)) {
+                continue;
+            }
+
+            foreach ($words as $i => $w) {
+                if ($w === '' || !in_array($w, $kpiWords, true)) {
+                    continue;
+                }
+
+                $nearestPos = null;
+                $nearestDist = null;
+                foreach ($numberPositions as $pos => $num) {
+                    $dist = abs($pos - $i);
+                    if ($nearestDist === null || $dist < $nearestDist) {
+                        $nearestDist = $dist;
+                        $nearestPos = $pos;
+                    }
+                }
+                if ($nearestPos === null || $nearestDist > 6) {
+                    continue;
+                }
+
+                if (!isset($claims[$nearestPos]) || $claims[$nearestPos]['distance'] > $nearestDist) {
+                    $claims[$nearestPos] = ['kpi' => $kpi, 'distance' => $nearestDist];
+                }
+            }
+        }
+
+        $results = [];
+        foreach ($claims as $pos => $claim) {
+            $results[] = [
+                'kpi_id' => $claim['kpi']->id,
+                'value' => (float) $numberPositions[$pos],
+                'confidence' => max(0.3, 0.9 - $claim['distance'] * 0.15),
+                'excerpt' => trim(implode(' ', array_slice($rawWords, max(0, $pos - 4), 9))),
+            ];
+        }
+
+        return $results;
+    }
+
+    /**
+     * A1 — analyse de sentiment d'un retour texte libre (commentaire projet/
+     * activité). Retourne un sentiment parmi positive/neutral/negative/tense
+     * + une confiance 0-1. "tense" (tension) est distinct de "negative" —
+     * un retour tendu (conflit, frustration exprimée) mérite une attention
+     * différente d'un simple retour négatif factuel (ex. "le matériel est
+     * arrivé en retard" est négatif mais pas tendu).
+     */
+    public function analyzeSentiment(string $text): array
+    {
+        if ($this->useMock) {
+            return $this->mockSentiment($text);
+        }
+
+        $systemPrompt = 'Analyse le sentiment de ce retour terrain (commentaire d\'un membre d\'équipe ou d\'un bénéficiaire, en français). '
+            . 'Réponds STRICTEMENT en JSON, sans texte autour ni bloc de code, au format : '
+            . '{"sentiment":"positive|neutral|negative|tense","confidence":0.0}. '
+            . '"tense" = tension ou conflit explicite (frustration envers une personne/une décision), distinct de "negative" qui est un simple constat factuel négatif (ex. un retard, une panne).';
+
+        $result = $this->callAI($systemPrompt, $text, 150);
+
+        if ($result['failed']) {
+            return $this->mockSentiment($text);
+        }
+
+        $decoded = json_decode($this->stripCodeFences($result['response']), true);
+        $sentiment = $decoded['sentiment'] ?? null;
+        if (!in_array($sentiment, ['positive', 'neutral', 'negative', 'tense'], true)) {
+            return $this->mockSentiment($text);
+        }
+
+        return ['sentiment' => $sentiment, 'confidence' => (float) ($decoded['confidence'] ?? 0.6)];
+    }
+
+    /**
+     * Deterministic keyword-based fallback — a coarse but honest heuristic
+     * (French keyword lists), never a guess dressed up as high-confidence:
+     * confidence is deliberately capped at 0.5 here, well below what a real
+     * LLM call would return, since a keyword match is a much weaker signal.
+     */
+    private function mockSentiment(string $text): array
+    {
+        $normalized = mb_strtolower($text);
+
+        $tenseWords = ['conflit', 'inacceptable', 'scandaleux', 'refuse', 'colère', 'plainte', 'menace'];
+        $negativeWords = ['problème', 'retard', 'panne', 'insuffisant', 'manque', 'difficile', 'échec', 'déçu', 'mauvais'];
+        $positiveWords = ['merci', 'satisfait', 'content', 'excellent', 'réussi', 'bien', 'apprécie', 'félicitations'];
+
+        foreach ($tenseWords as $word) {
+            if (str_contains($normalized, $word)) {
+                return ['sentiment' => 'tense', 'confidence' => 0.5];
+            }
+        }
+        foreach ($negativeWords as $word) {
+            if (str_contains($normalized, $word)) {
+                return ['sentiment' => 'negative', 'confidence' => 0.5];
+            }
+        }
+        foreach ($positiveWords as $word) {
+            if (str_contains($normalized, $word)) {
+                return ['sentiment' => 'positive', 'confidence' => 0.5];
+            }
+        }
+
+        return ['sentiment' => 'neutral', 'confidence' => 0.4];
+    }
+
+    /**
      * "Prévision des retards" (5.6) — genuinely forward-looking, unlike
      * Activity::isDelayed()/ScanDetectedRisks (5.11), which only flag an
      * activity ONCE it has already passed its deadline. This catches one
@@ -361,6 +639,107 @@ class AIService
         $typeLabel = $preset['label'] ?? 'ce type de projet';
         $categories = $preset['risk_categories'] ?? [];
 
+        // Previously pure templating — one boilerplate "Risque {catégorie}
+        // lié au type de projet" line per category, with no actual model
+        // call and no awareness of the project's own name/description. Now
+        // asks a real model for concrete, plausible risks grounded in known
+        // failure patterns for this kind of intervention (seasonal access,
+        // supplier delays, admin authorization lag, etc.), falling back to a
+        // curated per-type list (mockRiskSuggestions) rather than the old
+        // generic template when no model is available.
+        if ($this->useMock) {
+            return $this->mockRiskSuggestions($project, $typeLabel, $categories);
+        }
+
+        $systemPrompt = "Tu es un expert en gestion des risques pour des projets de développement/ONG. "
+            . "On te donne le type d'un projet, ses catégories de risques habituelles, et son nom/description. "
+            . "Propose 3 à 5 risques CONCRETS et RÉALISTES pour CE projet précis — jamais un risque générique "
+            . "du type \"Risque Sécurité lié au type de projet\". Base-toi sur des causes plausibles et connues "
+            . "pour ce type d'intervention (ex: saison des pluies bloquant un chantier ou l'accès à une zone, "
+            . "délai d'autorisation administrative, rupture de la chaîne d'approvisionnement, insécurité locale, "
+            . "faible taux de participation du public cible). Chaque catégorie proposée doit être l'une de celles "
+            . "fournies dans categories_disponibles, jamais inventée. "
+            . 'Réponds STRICTEMENT en JSON, sans texte autour ni bloc de code, sous la forme : '
+            . '[{"title": "...", "category": "...", "probability": 1-5, "impact": 1-5, "justification": "..."}].';
+
+        $userContent = json_encode([
+            'type_projet' => $typeLabel,
+            'categories_disponibles' => $categories,
+            'nom_projet' => $project->name,
+            'description_projet' => $project->description,
+            'zone_geographique' => $project->geographic_zone,
+        ], JSON_UNESCAPED_UNICODE);
+
+        $result = $this->callAI($systemPrompt, $userContent, 600);
+
+        if ($result['failed']) {
+            return $this->mockRiskSuggestions($project, $typeLabel, $categories);
+        }
+
+        $parsed = json_decode($this->stripCodeFences($result['response']), true);
+        if (!is_array($parsed) || empty($parsed)) {
+            return $this->mockRiskSuggestions($project, $typeLabel, $categories);
+        }
+
+        return collect($parsed)
+            ->filter(fn ($r) => is_array($r) && !empty($r['title']))
+            ->map(fn ($r) => [
+                'title' => $r['title'],
+                'category' => in_array($r['category'] ?? null, $categories, true) ? $r['category'] : ($categories[0] ?? 'Opérationnel'),
+                'probability' => max(1, min(5, (int) ($r['probability'] ?? 3))),
+                'impact' => max(1, min(5, (int) ($r['impact'] ?? 3))),
+                'justification' => $r['justification'] ?? '',
+            ])->values()->all();
+    }
+
+    /**
+     * Curated, per-project_type fallback used both in demo mode and when a
+     * real model call fails — deliberately more specific than a one-line
+     * generic template, grounded in failure patterns genuinely common to
+     * each kind of NGO intervention (see config/project_types.php for the
+     * type taxonomy). Falls back to the old generic per-category template
+     * only if a type has no curated entries matching its own categories.
+     */
+    private function mockRiskSuggestions(Project $project, string $typeLabel, array $categories): array
+    {
+        $byType = [
+            'intervention_terrain' => [
+                ['title' => "Accès aux zones ciblées compromis en saison des pluies", 'category' => 'Climatique', 'probability' => 4, 'impact' => 4, 'justification' => "Les routes vers les zones d'intervention rurales deviennent souvent impraticables durant la saison des pluies, retardant la distribution ou le suivi terrain."],
+                ['title' => 'Rupture de stock des intrants distribués aux bénéficiaires', 'category' => 'Logistique', 'probability' => 3, 'impact' => 4, 'justification' => 'Un fournisseur unique ou un délai de livraison sous-estimé peut interrompre la distribution en cours de projet.'],
+                ['title' => 'Insécurité ou tensions locales limitant les déplacements des équipes', 'category' => 'Sécurité', 'probability' => 2, 'impact' => 5, 'justification' => "Les zones d'intervention terrain peuvent connaître des tensions ponctuelles nécessitant un plan de repli des équipes."],
+            ],
+            'infrastructure' => [
+                ['title' => 'Retard de livraison du fournisseur principal de matériaux', 'category' => 'Fournisseur', 'probability' => 3, 'impact' => 4, 'justification' => "Les chantiers dépendent souvent d'un fournisseur principal dont tout retard se répercute directement sur le calendrier."],
+                ['title' => 'Blocage des travaux par la saison des pluies', 'category' => 'Technique', 'probability' => 4, 'impact' => 4, 'justification' => "Les travaux de construction/réhabilitation (forages, bâtiments) sont fréquemment interrompus par la montée des eaux ou l'inaccessibilité du site en saison des pluies."],
+                ['title' => 'Non-conformité aux normes techniques du bailleur', 'category' => 'Technique', 'probability' => 2, 'impact' => 4, 'justification' => 'Un contrôle qualité insuffisant en cours de chantier peut entraîner un rejet de la réception finale par le bailleur.'],
+            ],
+            'training' => [
+                ['title' => 'Faible taux de présence des participants ciblés', 'category' => 'Opérationnel', 'probability' => 3, 'impact' => 3, 'justification' => 'Les contraintes agricoles/professionnelles locales réduisent souvent la disponibilité du public cible aux dates prévues.'],
+                ['title' => 'Indisponibilité du formateur ou de la salle prévue', 'category' => 'Logistique', 'probability' => 2, 'impact' => 3, 'justification' => "L'absence d'un plan de secours pour l'intervenant ou le lieu peut retarder plusieurs sessions en cascade."],
+            ],
+            'research_evaluation' => [
+                ['title' => 'Biais ou refus de participation des enquêtés', 'category' => 'Méthodologique', 'probability' => 3, 'impact' => 3, 'justification' => "Un taux de réponse faible ou non représentatif fragilise la validité des conclusions de l'étude."],
+                ['title' => 'Approbation éthique retardée', 'category' => 'Éthique', 'probability' => 2, 'impact' => 4, 'justification' => "Le délai d'un comité d'éthique externe est rarement sous le contrôle direct de l'équipe projet."],
+            ],
+            'advocacy' => [
+                ['title' => 'Message mal reçu par une partie prenante clé', 'category' => 'Réputationnel', 'probability' => 2, 'impact' => 4, 'justification' => "Une campagne de sensibilisation mal calibrée culturellement peut nuire à la crédibilité de l'ONG localement."],
+                ['title' => 'Contexte politique défavorable à la mobilisation', 'category' => 'Politique', 'probability' => 2, 'impact' => 3, 'justification' => "Un changement d'agenda institutionnel peut réduire la disponibilité des décideurs ciblés par le plaidoyer."],
+            ],
+            'other' => [
+                ['title' => 'Dépassement du budget alloué avant la fin du projet', 'category' => 'Financier', 'probability' => 3, 'impact' => 4, 'justification' => "Sans ligne de suivi dédiée, le rythme de consommation budgétaire peut dépasser l'avancement réel des activités."],
+                ['title' => 'Retard cumulé sur le calendrier global du projet', 'category' => 'Opérationnel', 'probability' => 3, 'impact' => 3, 'justification' => "Plusieurs petits retards d'activités non anticipés peuvent s'accumuler et menacer la date de clôture."],
+            ],
+        ];
+
+        $suggestions = array_values(array_filter(
+            $byType[$project->project_type] ?? [],
+            fn ($s) => in_array($s['category'], $categories, true)
+        ));
+
+        if (!empty($suggestions)) {
+            return $suggestions;
+        }
+
         return collect($categories)->map(fn ($category) => [
             'title' => "Risque {$category} lié au type de projet",
             'category' => $category,
@@ -413,6 +792,121 @@ class AIService
     }
 
     /**
+     * Plan §I — suggère des activités concrètes pour atteindre un objectif
+     * de niveau "Résultat Attendu" (le seul niveau qui a vocation à porter
+     * des activités — voir ActivityController::store()). Grounded dans le
+     * titre/description de CET objectif précis, pas seulement le type de
+     * projet — deux objectifs du même type de projet donnent des activités
+     * différentes si leurs libellés diffèrent. Jamais de date suggérée (le
+     * coordinateur les fixe à l'acceptation, comme pour toute Activity).
+     */
+    public function suggestActivitiesForGoal(Goal $goal): array
+    {
+        $goal->loadMissing('project');
+        $project = $goal->project;
+        $preset = $project?->project_type ? $project->typePreset() : null;
+        $typeLabel = $preset['label'] ?? null;
+
+        if ($this->useMock) {
+            return $this->mockActivitySuggestions($goal, $typeLabel);
+        }
+
+        $systemPrompt = "Tu es un expert en conception de projets de développement/ONG. On te donne un objectif "
+            . "(\"Résultat Attendu\") d'un projet, avec sa description et le type de projet. Propose 3 à 5 activités "
+            . "CONCRÈTES et RÉALISABLES pour atteindre CET objectif précis — jamais une activité générique type "
+            . "\"Mettre en œuvre l'objectif\". Base-toi sur des activités réellement menées par des ONG pour ce genre "
+            . "de résultat (ex: pour \"Améliorer l'accès à l'eau potable\", des activités comme le forage de puits, "
+            . "la formation de comités de gestion de l'eau, la sensibilisation à l'hygiène). "
+            . 'Réponds STRICTEMENT en JSON, sans texte autour ni bloc de code, sous la forme : '
+            . '[{"name": "...", "description": "...", "justification": "..."}].';
+
+        $userContent = json_encode([
+            'objectif' => $goal->title,
+            'description_objectif' => $goal->description,
+            'type_projet' => $typeLabel,
+            'nom_projet' => $project?->name,
+        ], JSON_UNESCAPED_UNICODE);
+
+        $result = $this->callAI($systemPrompt, $userContent, 600);
+
+        if ($result['failed']) {
+            return $this->mockActivitySuggestions($goal, $typeLabel);
+        }
+
+        $parsed = json_decode($this->stripCodeFences($result['response']), true);
+        if (!is_array($parsed) || empty($parsed)) {
+            return $this->mockActivitySuggestions($goal, $typeLabel);
+        }
+
+        return collect($parsed)
+            ->filter(fn ($a) => is_array($a) && !empty($a['name']))
+            ->map(fn ($a) => [
+                'name' => $a['name'],
+                'description' => $a['description'] ?? null,
+                'justification' => $a['justification'] ?? '',
+            ])->values()->all();
+    }
+
+    /**
+     * Curated, per-project_type fallback — same reasoning as
+     * mockRiskSuggestions(): more useful than a single generic line, without
+     * needing a real model call. Genuinely common NGO activity patterns per
+     * intervention type, not tailored to the goal's specific wording (a
+     * real model call is what makes suggestions goal-specific — the mock
+     * can only be type-specific).
+     */
+    private function mockActivitySuggestions(Goal $goal, ?string $typeLabel): array
+    {
+        $byType = [
+            'intervention_terrain' => [
+                ['name' => 'Cartographie et diagnostic des besoins dans la zone cible', 'description' => 'Recensement des ménages/bénéficiaires et évaluation des besoins prioritaires avant intervention.'],
+                ['name' => 'Distribution des kits/intrants aux bénéficiaires', 'description' => "Organisation logistique de la distribution, avec listes d'émargement."],
+                ['name' => 'Session de sensibilisation communautaire', 'description' => "Rencontre avec les leaders et bénéficiaires pour expliquer l'intervention et recueillir leur adhésion."],
+            ],
+            'infrastructure' => [
+                ['name' => 'Étude technique et choix du site', 'description' => 'Évaluation technique préalable et validation du site avec les autorités locales.'],
+                ['name' => 'Appel d\'offres et sélection du fournisseur/prestataire', 'description' => 'Consultation de plusieurs prestataires et sélection selon les critères qualité/prix.'],
+                ['name' => 'Réalisation des travaux', 'description' => 'Exécution des travaux de construction/réhabilitation sous supervision technique.'],
+                ['name' => 'Réception et contrôle qualité de l\'ouvrage', 'description' => 'Vérification de la conformité aux normes avant livraison officielle.'],
+            ],
+            'training' => [
+                ['name' => 'Élaboration du contenu et du support de formation', 'description' => 'Conception pédagogique adaptée au public cible.'],
+                ['name' => 'Recrutement/mobilisation des participants', 'description' => 'Identification et inscription du public cible selon les critères du projet.'],
+                ['name' => 'Sessions de formation', 'description' => 'Déroulement des sessions selon le calendrier prévu.'],
+                ['name' => 'Évaluation des acquis post-formation', 'description' => 'Test ou mise en situation pour mesurer les compétences acquises.'],
+            ],
+            'research_evaluation' => [
+                ['name' => 'Conception méthodologique de l\'étude', 'description' => "Définition de l'échantillon, des outils de collecte et du protocole."],
+                ['name' => 'Collecte de données terrain', 'description' => "Administration des enquêtes/entretiens auprès de l'échantillon ciblé."],
+                ['name' => 'Analyse des données et rédaction du rapport', 'description' => 'Traitement statistique/qualitatif et restitution des résultats.'],
+            ],
+            'advocacy' => [
+                ['name' => 'Élaboration du plan de plaidoyer et des messages clés', 'description' => 'Définition des cibles, messages et canaux de diffusion.'],
+                ['name' => 'Rencontres avec les décideurs/parties prenantes', 'description' => 'Séances de plaidoyer direct auprès des autorités ou institutions ciblées.'],
+                ['name' => 'Campagne de sensibilisation publique', 'description' => 'Diffusion des messages via les canaux choisis (radio, réseaux sociaux, presse).'],
+            ],
+            'other' => [
+                ['name' => 'Planification détaillée de l\'activité', 'description' => "Définition des étapes, ressources et calendrier nécessaires pour atteindre l'objectif."],
+                ['name' => 'Mise en œuvre sur le terrain', 'description' => "Exécution des actions prévues auprès des bénéficiaires."],
+                ['name' => 'Suivi et reporting', 'description' => "Collecte des données de suivi pour mesurer la progression vers l'objectif."],
+            ],
+        ];
+
+        $project = $goal->project;
+        $activities = $byType[$project?->project_type] ?? $byType['other'];
+
+        return collect($activities)->map(fn ($a) => [
+            'name' => $a['name'],
+            'description' => $a['description'],
+            'justification' => sprintf(
+                'Activité courante pour atteindre un objectif du type "%s" — à affiner selon le contexte réel de "%s".',
+                $typeLabel ?? 'ce projet',
+                $goal->title
+            ),
+        ])->values()->all();
+    }
+
+    /**
      * Generates a concrete, actionable mitigation plan for a risk — called
      * automatically right after a Risk is created (RiskController::store(),
      * RiskController::acceptSuggestion(), ScanDetectedRisks), so this field
@@ -425,8 +919,10 @@ class AIService
      */
     public function generateMitigationPlan(Risk $risk): string
     {
+        $similar = $this->findSimilarResolvedRisks($risk);
+
         if ($this->useMock) {
-            return $this->mockMitigationPlan($risk);
+            return $this->mockMitigationPlan($risk, $similar);
         }
 
         $risk->loadMissing('project');
@@ -436,7 +932,10 @@ class AIService
             . "Réponds UNIQUEMENT par un plan de mitigation concret et actionnable, en une à deux phrases courtes, "
             . "sans formule d'introduction ni de politesse, sans markdown — une recommandation directement exploitable, "
             . "du type \"Commander le matériel 2 semaines plus tôt\" pour un retard logistique. "
-            . "Sois spécifique au contexte fourni, jamais générique.";
+            . "Sois spécifique au contexte fourni, jamais générique. "
+            . "A7/B5 : si des résolutions passées de risques similaires (même catégorie) sont fournies ci-dessous, "
+            . "privilégie une suggestion qui s'en inspire explicitement (ex. \"Comme pour [titre], envisager : ...\") "
+            . "plutôt qu'une recommandation générique — mais n'invente jamais une résolution passée qui n'est pas listée.";
 
         $userContent = json_encode([
             'projet' => $risk->project?->name,
@@ -446,15 +945,137 @@ class AIService
             'probabilite' => $risk->probability,
             'impact' => $risk->impact,
             'niveau' => $risk->getRiskLevel(),
+            'resolutions_passees_similaires' => $similar->map(fn (Risk $r) => [
+                'titre' => $r->title,
+                'resolution' => $r->resolution_note,
+            ])->all(),
         ], JSON_UNESCAPED_UNICODE);
 
         $result = $this->callAI($systemPrompt, $userContent, 200);
 
-        return $result['failed'] ? $this->mockMitigationPlan($risk) : trim($result['response']);
+        return $result['failed'] ? $this->mockMitigationPlan($risk, $similar) : trim($result['response']);
     }
 
-    private function mockMitigationPlan(Risk $risk): string
+    /**
+     * Moteur de recommandation (module 3) — interroge la base de
+     * connaissances historique pour un risque qui vient de passer orange
+     * (HIGH) ou rouge (CRITICAL), et retourne la mesure qui a réellement
+     * résolu un risque similaire par le passé. Retourne `null` s'il n'existe
+     * aucune résolution passée exploitable : une carte de recommandation ne
+     * doit JAMAIS être affichée sur une expérience inventée — même règle
+     * que estimateHeadcount()/extractInvoiceData(), qui préfèrent l'absence
+     * de réponse à un chiffre fictif présenté comme réel.
+     *
+     * @return array{source_risk_id:int, source_risk_title:string, source_project_id:int, source_project_name:?string, resolution_note:string, recommended_action:string, confidence:float}|null
+     */
+    public function recommendMitigationFromHistory(Risk $risk): ?array
     {
+        $similar = $this->findSimilarResolvedRisks($risk, 1)->first();
+
+        if (!$similar) {
+            return null;
+        }
+
+        $similar->loadMissing('project');
+
+        // Une résolution issue du MÊME projet est plus transposable (même
+        // terrain, mêmes fournisseurs, mêmes équipes) qu'une résolution
+        // venue d'un autre projet de l'organisation — d'où la confiance plus
+        // élevée. Jamais 1.0 : c'est une suggestion à valider par un humain.
+        $confidence = $similar->project_id === $risk->project_id ? 0.75 : 0.6;
+
+        return [
+            'source_risk_id' => $similar->id,
+            'source_risk_title' => $similar->title ?? $similar->description,
+            'source_project_id' => $similar->project_id,
+            'source_project_name' => $similar->project?->name,
+            'resolution_note' => $similar->resolution_note,
+            'recommended_action' => $this->adaptHistoricalResolution($risk, $similar),
+            'confidence' => $confidence,
+        ];
+    }
+
+    /**
+     * Reformule la résolution passée en une action directement applicable au
+     * risque courant. En mode démo (ou si l'appel échoue) on retourne la
+     * note de résolution telle quelle : c'est une donnée réelle saisie par
+     * un humain, jamais une invention — la dégradation ne perd que la
+     * reformulation, pas la substance de la recommandation.
+     */
+    private function adaptHistoricalResolution(Risk $risk, Risk $similar): string
+    {
+        if ($this->useMock) {
+            return $similar->resolution_note;
+        }
+
+        $systemPrompt = "Tu aides un coordinateur de projet ONG à réappliquer une mesure qui a déjà fonctionné. "
+            . "On te donne un risque ACTUEL et la mesure qui a résolu un risque PASSÉ similaire. "
+            . "Réponds UNIQUEMENT par la mesure à appliquer maintenant, en une phrase courte et actionnable, "
+            . "sans markdown, sans préambule, sans politesse. Reste fidèle à la mesure passée : tu la transposes "
+            . "au contexte actuel, tu n'en inventes jamais une autre.";
+
+        $userContent = json_encode([
+            'risque_actuel' => [
+                'titre' => $risk->title,
+                'categorie' => $risk->category,
+                'description' => $risk->description,
+                'niveau' => $risk->getRiskLevel(),
+            ],
+            'risque_passe' => [
+                'titre' => $similar->title,
+                'projet' => $similar->project?->name,
+                'mesure_qui_a_fonctionne' => $similar->resolution_note,
+            ],
+        ], JSON_UNESCAPED_UNICODE);
+
+        $result = $this->callAI($systemPrompt, $userContent, 150);
+
+        return $result['failed'] ? $similar->resolution_note : trim($result['response']);
+    }
+
+    /**
+     * A7/B5 — version simple du moteur de recommandations historiques :
+     * même catégorie, résolu récemment, avec une note de résolution
+     * renseignée. Pas de recherche sémantique/embeddings ici par choix
+     * délibéré (voir le plan d'implémentation) — une correspondance par
+     * catégorie suffit tant que l'historique est encore limité, et coûte
+     * infiniment moins cher à construire/maintenir qu'un magasin de vecteurs.
+     *
+     * Restreint aux projets de la MÊME organisation : la base de
+     * connaissances historique est celle de l'ONG, jamais celle des autres
+     * locataires de la plateforme — sans ce filtre, un titre de risque et la
+     * façon dont une autre organisation l'a résolu fuiteraient dans le plan
+     * de mitigation affiché ici.
+     */
+    private function findSimilarResolvedRisks(Risk $risk, int $limit = 3): \Illuminate\Support\Collection
+    {
+        if (!$risk->exists) {
+            return collect();
+        }
+
+        $risk->loadMissing('project');
+        $orgId = $risk->project?->org_id;
+
+        if ($orgId === null) {
+            return collect();
+        }
+
+        return Risk::where('category', $risk->category)
+            ->where('id', '!=', $risk->id)
+            ->whereNotNull('resolution_note')
+            ->whereHas('project', fn ($query) => $query->where('org_id', $orgId))
+            ->orderByDesc('closed_at')
+            ->limit($limit)
+            ->get();
+    }
+
+    private function mockMitigationPlan(Risk $risk, ?\Illuminate\Support\Collection $similar = null): string
+    {
+        $mostRecent = $similar?->first();
+        if ($mostRecent) {
+            return "Comme pour le risque \"{$mostRecent->title}\", résolu en : {$mostRecent->resolution_note}. Souhaitez-vous explorer cette option ?";
+        }
+
         return match ($risk->category) {
             'Logistique' => 'Anticiper la commande/livraison critique de 2 semaines et identifier un fournisseur de secours.',
             'Financier' => 'Geler les dépenses non essentielles sur cette ligne et solliciter un arbitrage budgétaire.',
@@ -640,6 +1261,11 @@ TON RÔLE :
 - Vouvoie toujours l'utilisateur, jamais de tutoiement.
 - Tu es un assistant dédié au suivi-évaluation de projets, pas un assistant généraliste. Si une question n'a aucun rapport avec la plateforme, les projets, ou le travail de l'utilisateur (culture générale, recette de cuisine, blague, etc.), ne réponds pas sur le fond : indique poliment que ce n'est pas ton rôle, puis ramène la conversation vers le contexte du projet (propose par exemple de faire le point sur l'avancement, les risques ou le budget).
 - Réponds en français, sauf si on t'écrit dans une autre langue.
+- A10 : si ta réponse contient une comparaison chiffrée qui se prêterait à un graphique (ex. une évolution mensuelle, une répartition par catégorie/statut/genre), ajoute à la toute fin de ta réponse, après le texte, un bloc au format exact suivant (rien d'autre sur ces lignes) :
+```chart
+{"type":"bar","labels":["Label 1","Label 2"],"datasets":[{"label":"Nom de la série","data":[10,20]}]}
+```
+  "type" vaut "bar" ou "line". N'ajoute ce bloc QUE si tu as des chiffres réels à y mettre (jamais de données inventées) — la plupart des réponses n'en ont pas besoin, ne force jamais un graphique qui n'apporte rien.
 
 {$this->sharedToneInstructions()}
 PROMPT;
@@ -1383,13 +2009,15 @@ TONE;
      */
     public function analyzePhotoPlausibility(string $photoPath, ?string $activityName, ?string $formName): array
     {
+        // Deliberate demo-mode default — no real vision model to ask, so
+        // 'pass' here is an honest "not evaluated", not a masked failure.
         if ($this->useMock) {
             return ['result' => 'pass', 'reason' => null];
         }
 
         $absolutePath = Storage::disk('public')->path($photoPath);
         if (!is_file($absolutePath)) {
-            return ['result' => 'pass', 'reason' => null];
+            return ['result' => 'unavailable', 'reason' => "Fichier photo introuvable sur le serveur — vérification impossible."];
         }
 
         $mimeType = strtolower(pathinfo($absolutePath, PATHINFO_EXTENSION)) === 'png' ? 'image/png' : 'image/jpeg';
@@ -1406,18 +2034,277 @@ TONE;
 
         $result = $this->callVisionAI($systemPrompt, $userContent, $base64, $mimeType);
 
+        // A failed API call (quota, timeout, network) is NOT the same thing
+        // as a real "plausible" verdict — silently returning 'pass' here
+        // would make a reviewer believe the photo was actually checked and
+        // came back clean, when in fact no check happened at all. 'unavailable'
+        // says so honestly instead of masquerading as a clean bill of health.
         if ($result['failed']) {
-            return ['result' => 'pass', 'reason' => null];
+            return ['result' => 'unavailable', 'reason' => "Vérification IA indisponible (service momentanément inaccessible) — à vérifier manuellement."];
         }
 
         $parsed = json_decode($this->stripCodeFences($result['response']), true);
         if (!is_array($parsed) || !isset($parsed['verdict'])) {
-            return ['result' => 'pass', 'reason' => null];
+            return ['result' => 'unavailable', 'reason' => "Réponse IA illisible — à vérifier manuellement."];
         }
 
         return [
             'result' => $parsed['verdict'] === 'suspect' ? 'flagged' : 'pass',
             'reason' => $parsed['raison'] ?? null,
+        ];
+    }
+
+    /**
+     * A4 — estimation indicative du nombre de personnes visibles sur une
+     * photo de preuve terrain (ex. une photo de formation), pour
+     * comparaison par le relecteur avec les données déclarées. Retourne
+     * TOUJOURS null en mode démo — contrairement à analyzePhotoPlausibility()
+     * (qui peut se permettre un 'pass' par défaut, une absence de verdict),
+     * inventer un chiffre de comptage ici serait présenter une estimation
+     * fictive comme un vrai signal, ce qui est explicitement ce que ce
+     * plan interdit ("jamais une preuve, toujours indicative"). Fiabilité
+     * limitée au-delà d'une dizaine de personnes ou en extérieur — le
+     * champ 'confidence' reflète cette limite, jamais surestimée.
+     */
+    public function estimateHeadcount(string $photoPath): ?array
+    {
+        $absolutePath = Storage::disk('public')->path($photoPath);
+        if (!is_file($absolutePath)) {
+            return null;
+        }
+
+        // Un détecteur d'objets dédié (YOLOv8) compte les silhouettes
+        // beaucoup plus fiablement qu'un modèle de langage multimodal : on
+        // l'interroge en premier dès qu'il est configuré, et on ne retombe
+        // sur le LLM de vision que s'il est absent ou injoignable.
+        $detected = $this->detectWithObjectDetector($absolutePath);
+        if ($detected !== null && isset($detected['persons']) && is_numeric($detected['persons'])) {
+            $count = max(0, (int) $detected['persons']);
+
+            return ['count' => $count, 'confidence' => $this->headcountConfidenceFor($count)];
+        }
+
+        if ($this->useMock) {
+            return null;
+        }
+
+        $mimeType = strtolower(pathinfo($absolutePath, PATHINFO_EXTENSION)) === 'png' ? 'image/png' : 'image/jpeg';
+        $base64 = base64_encode(file_get_contents($absolutePath));
+
+        $systemPrompt = "Tu estimes le nombre de personnes visibles sur une photo de terrain (ONG/développement). "
+            . "Compte uniquement les personnes clairement identifiables comme telles (pas des silhouettes ambiguës). "
+            . "Indique ta confiance : 'high' si moins de 10 personnes toutes bien visibles, 'medium' si 10-30 ou "
+            . "partiellement masquées, 'low' au-delà de 30, en extérieur dense, ou si la scène est ambiguë. "
+            . 'Réponds STRICTEMENT en JSON, sans texte autour ni bloc de code : {"count": 0, "confidence": "high|medium|low"}.';
+
+        $result = $this->callVisionAI($systemPrompt, 'Estime le nombre de personnes sur cette photo.', $base64, $mimeType);
+
+        if ($result['failed']) {
+            return null;
+        }
+
+        $parsed = json_decode($this->stripCodeFences($result['response']), true);
+        if (!is_array($parsed) || !isset($parsed['count']) || !is_numeric($parsed['count'])) {
+            return null;
+        }
+
+        return [
+            'count' => (int) $parsed['count'],
+            'confidence' => in_array($parsed['confidence'] ?? null, ['high', 'medium', 'low'], true) ? $parsed['confidence'] : 'low',
+        ];
+    }
+
+    /**
+     * Mêmes paliers que ceux demandés au LLM de vision dans
+     * estimateHeadcount(), appliqués ici de façon déterministe au comptage
+     * du détecteur — pour que « confiance moyenne » veuille dire exactement
+     * la même chose quelle que soit la source du chiffre.
+     */
+    private function headcountConfidenceFor(int $count): string
+    {
+        return match (true) {
+            $count < 10 => 'high',
+            $count <= 30 => 'medium',
+            default => 'low',
+        };
+    }
+
+    /**
+     * Module 4, protection de la vie privée (RGPD) — localise les visages
+     * d'une photo de preuve terrain pour que FaceBlurService puisse les
+     * flouter avant le stockage définitif. Retourne :
+     *  - un tableau de boîtes normalisées (0-1) — éventuellement vide, ce
+     *    qui signifie « analysé, aucun visage » ;
+     *  - `null` — « détection indisponible », ce qui est une information
+     *    différente et jamais présentée comme une photo sans visage (voir
+     *    FaceBlurService, qui conserve alors la photo en l'état et le signale
+     *    au lieu de laisser croire qu'elle est anonymisée).
+     */
+    public function detectFaces(string $photoPath): ?array
+    {
+        $absolutePath = Storage::disk('public')->path($photoPath);
+        if (!is_file($absolutePath)) {
+            return null;
+        }
+
+        $detected = $this->detectWithObjectDetector($absolutePath);
+        if ($detected !== null && isset($detected['faces']) && is_array($detected['faces'])) {
+            return $this->normalizeBoxes($detected['faces']);
+        }
+
+        if ($this->useMock) {
+            return null;
+        }
+
+        $mimeType = strtolower(pathinfo($absolutePath, PATHINFO_EXTENSION)) === 'png' ? 'image/png' : 'image/jpeg';
+        $base64 = base64_encode(file_get_contents($absolutePath));
+
+        $systemPrompt = "Tu localises les visages humains sur une photo. Pour chaque visage clairement visible, "
+            . "donne sa boîte englobante en coordonnées NORMALISÉES entre 0 et 1 (origine en haut à gauche) : "
+            . "x et y = coin supérieur gauche, w = largeur, h = hauteur. N'inclus jamais un visage dont tu n'es pas sûr. "
+            . 'Réponds STRICTEMENT en JSON, sans texte autour ni bloc de code : {"faces": [{"x": 0.1, "y": 0.2, "w": 0.05, "h": 0.07}]}.';
+
+        $result = $this->callVisionAI($systemPrompt, 'Localise les visages sur cette photo.', $base64, $mimeType, 800);
+
+        if ($result['failed']) {
+            return null;
+        }
+
+        $parsed = json_decode($this->stripCodeFences($result['response']), true);
+        if (!is_array($parsed) || !isset($parsed['faces']) || !is_array($parsed['faces'])) {
+            return null;
+        }
+
+        return $this->normalizeBoxes($parsed['faces']);
+    }
+
+    /**
+     * Ne garde que des boîtes exploitables : les quatre clés présentes et
+     * numériques, ramenées dans [0,1], surface non nulle. Une boîte
+     * approximative floute un peu trop large — sans conséquence — alors
+     * qu'une boîte malformée ferait échouer le rognage GD côté
+     * FaceBlurService.
+     */
+    private function normalizeBoxes(array $boxes): array
+    {
+        $clamp = fn ($value) => max(0.0, min(1.0, (float) $value));
+
+        return collect($boxes)
+            ->filter(fn ($box) => is_array($box)
+                && is_numeric($box['x'] ?? null) && is_numeric($box['y'] ?? null)
+                && is_numeric($box['w'] ?? null) && is_numeric($box['h'] ?? null))
+            ->map(fn ($box) => [
+                'x' => $clamp($box['x']),
+                'y' => $clamp($box['y']),
+                'w' => $clamp($box['w']),
+                'h' => $clamp($box['h']),
+            ])
+            ->filter(fn ($box) => $box['w'] > 0 && $box['h'] > 0)
+            ->values()
+            ->all();
+    }
+
+    /**
+     * Appelle le microservice de détection d'objets configuré (YOLOv8, voir
+     * config/services.php). Retourne `null` — jamais une exception — quand
+     * il n'est pas configuré, injoignable ou répond quelque chose
+     * d'illisible : le comptage et le floutage ont chacun leur propre repli,
+     * et une panne d'infrastructure ne doit jamais faire échouer une
+     * soumission terrain déjà enregistrée.
+     */
+    private function detectWithObjectDetector(string $absolutePath): ?array
+    {
+        if ($this->detectorUrl === null) {
+            return null;
+        }
+
+        try {
+            $request = Http::timeout((int) config('services.vision.detector_timeout', 30));
+
+            if ($token = config('services.vision.detector_token')) {
+                $request = $request->withToken($token);
+            }
+
+            $response = $request
+                ->attach('image', file_get_contents($absolutePath), basename($absolutePath))
+                ->post($this->detectorUrl);
+
+            if ($response->failed()) {
+                Log::warning('AIService: détecteur d\'objets en erreur', [
+                    'status' => $response->status(),
+                    'body' => mb_substr($response->body(), 0, 500),
+                ]);
+
+                return null;
+            }
+
+            $parsed = $response->json();
+
+            return is_array($parsed) ? $parsed : null;
+        } catch (\Throwable $e) {
+            Log::warning('AIService: détecteur d\'objets injoignable', ['exception' => $e->getMessage()]);
+
+            return null;
+        }
+    }
+
+    /**
+     * B/C — OCR de facture : lit une photo de facture/reçu et en extrait
+     * montant/fournisseur/date, plus une suggestion de ligne budgétaire
+     * parmi celles EXISTANTES du projet (jamais une catégorie inventée).
+     * Toujours `null` en mode démo — contrairement à
+     * analyzePhotoPlausibility() (qui peut se permettre un défaut neutre
+     * 'pass'), inventer un montant ici présenterait un chiffre fictif comme
+     * une lecture réelle, exactement ce que estimateHeadcount() refuse déjà
+     * de faire pour la même raison. L'utilisateur reste toujours maître de
+     * corriger avant soumission — jamais auto-soumis.
+     */
+    public function extractInvoiceData(string $photoPath, \Illuminate\Support\Collection $budgetLines): ?array
+    {
+        if ($this->useMock) {
+            return null;
+        }
+
+        $absolutePath = Storage::disk('public')->path($photoPath);
+        if (!is_file($absolutePath)) {
+            return null;
+        }
+
+        $mimeType = strtolower(pathinfo($absolutePath, PATHINFO_EXTENSION)) === 'png' ? 'image/png' : 'image/jpeg';
+        $base64 = base64_encode(file_get_contents($absolutePath));
+
+        $systemPrompt = "Tu lis une photo de facture ou de reçu soumis comme justificatif de dépense pour un projet ONG. "
+            . "Extrais le montant total, le nom du fournisseur, et la date si visible. On te fournit aussi la liste "
+            . "EXACTE des lignes budgétaires déjà définies pour ce projet (id, catégorie) — suggère celle qui correspond "
+            . "le mieux au contenu de la facture. N'invente jamais une ligne qui n'est pas dans la liste : si aucune ne "
+            . "correspond clairement, renvoie null pour suggested_budget_line_id. Réponds STRICTEMENT en JSON, sans "
+            . 'texte autour ni bloc de code : {"amount": 0, "vendor": "...", "date": "YYYY-MM-DD ou null", '
+            . '"suggested_budget_line_id": 0, "confidence": 0.0}.';
+
+        $userContent = json_encode([
+            'lignes_budgetaires_du_projet' => $budgetLines->map(fn ($b) => ['id' => $b->id, 'categorie' => $b->category])->values(),
+        ], JSON_UNESCAPED_UNICODE);
+
+        $result = $this->callVisionAI($systemPrompt, $userContent, $base64, $mimeType, 400);
+
+        if ($result['failed']) {
+            return null;
+        }
+
+        $parsed = json_decode($this->stripCodeFences($result['response']), true);
+        if (!is_array($parsed) || !isset($parsed['amount']) || !is_numeric($parsed['amount'])) {
+            return null;
+        }
+
+        $validLineIds = $budgetLines->pluck('id')->all();
+        $suggestedLineId = $parsed['suggested_budget_line_id'] ?? null;
+
+        return [
+            'amount' => (float) $parsed['amount'],
+            'vendor' => is_string($parsed['vendor'] ?? null) ? $parsed['vendor'] : null,
+            'date' => is_string($parsed['date'] ?? null) ? $parsed['date'] : null,
+            'suggested_budget_line_id' => in_array($suggestedLineId, $validLineIds, true) ? (int) $suggestedLineId : null,
+            'confidence' => (float) ($parsed['confidence'] ?? 0.5),
         ];
     }
 

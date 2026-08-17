@@ -128,6 +128,76 @@ class BudgetGovernanceTest extends TestCase
         )->assertStatus(422);
     }
 
+    // ========== Hiérarchie Objectif -> Activité -> Ligne budgétaire ==========
+    // Le comptable peut, à la création d'une ligne, rattacher directement
+    // les activités qui l'utiliseront (direction inverse d'Activity.budget_line_id,
+    // qui existait déjà — voir §6.1 ci-dessus).
+
+    public function test_creating_a_budget_line_can_link_activities_to_it(): void
+    {
+        $activityA = Activity::factory()->create(['project_id' => $this->project->id]);
+        $activityB = Activity::factory()->create(['project_id' => $this->project->id]);
+
+        Sanctum::actingAs($this->coordinator, ['*']);
+        $budgetId = $this->postJson("/api/v1/projects/{$this->project->id}/finance/budgets", [
+            'category' => 'Carburant mission terrain',
+            'allocated' => 500000,
+            'activity_ids' => [$activityA->id, $activityB->id],
+        ])->assertStatus(201)->json('data.id');
+
+        $this->assertDatabaseHas('activities', ['id' => $activityA->id, 'budget_line_id' => $budgetId]);
+        $this->assertDatabaseHas('activities', ['id' => $activityB->id, 'budget_line_id' => $budgetId]);
+    }
+
+    public function test_creating_a_budget_line_without_activity_ids_links_nothing(): void
+    {
+        Sanctum::actingAs($this->coordinator, ['*']);
+        $this->postJson("/api/v1/projects/{$this->project->id}/finance/budgets", [
+            'category' => 'Logistique',
+            'allocated' => 100000,
+        ])->assertStatus(201);
+
+        $this->assertDatabaseCount('activities', 0);
+    }
+
+    public function test_cannot_link_a_budget_line_to_an_activity_from_another_project(): void
+    {
+        $otherProject = Project::factory()->create(['org_id' => $this->org->id]);
+        $foreignActivity = Activity::factory()->create(['project_id' => $otherProject->id]);
+
+        Sanctum::actingAs($this->coordinator, ['*']);
+        $this->postJson("/api/v1/projects/{$this->project->id}/finance/budgets", [
+            'category' => 'Logistique',
+            'allocated' => 100000,
+            'activity_ids' => [$foreignActivity->id],
+        ])->assertStatus(422);
+    }
+
+    /**
+     * GET .../activities previously never exposed budget_line_id at all —
+     * write-only from this endpoint's perspective, even though the frontend
+     * edit form (openEditActivity()) reads it straight from this response to
+     * pre-fill the budget-line dropdown, so an activity with a real link
+     * always looked unlinked the moment you reopened its edit form.
+     */
+    public function test_activity_list_exposes_its_linked_budget_line(): void
+    {
+        $activity = Activity::factory()->create(['project_id' => $this->project->id]);
+
+        Sanctum::actingAs($this->coordinator, ['*']);
+        $this->postJson("/api/v1/projects/{$this->project->id}/finance/budgets", [
+            'category' => 'Carburant',
+            'allocated' => 200000,
+            'activity_ids' => [$activity->id],
+        ])->assertStatus(201);
+
+        $response = $this->getJson("/api/v1/projects/{$this->project->id}/activities")->assertStatus(200);
+        $row = collect($response->json('data'))->firstWhere('id', $activity->id);
+
+        $this->assertNotNull($row['budget_line_id']);
+        $this->assertSame('Carburant', $row['budget_line']['category']);
+    }
+
     // ========== §6.2 — pièces jointes multiples ==========
 
     public function test_submitter_can_attach_multiple_files_to_an_expense(): void
@@ -158,6 +228,46 @@ class BudgetGovernanceTest extends TestCase
             "/api/v1/projects/{$this->project->id}/finance/expenses/{$expenseId}/attachments",
             ['files' => [UploadedFile::fake()->create('facture.pdf', 100)]]
         )->assertStatus(403);
+    }
+
+    /**
+     * Le bailleur doit pouvoir "vérifier visuellement les factures d'achat
+     * validées" (cahier des charges) — un lien réel, pas juste un compteur.
+     * Le coordinateur/responsable S&E, eux, ne voient jamais le contenu des
+     * pièces jointes (seulement leur existence, via has_proof côté dépense).
+     */
+    public function test_partner_and_accountant_see_attachment_urls_but_coordinator_does_not(): void
+    {
+        $expenseId = $this->submitExpense();
+        Sanctum::actingAs($this->coordinator, ['*']);
+        $this->postJson(
+            "/api/v1/projects/{$this->project->id}/finance/expenses/{$expenseId}/attachments",
+            ['files' => [UploadedFile::fake()->create('facture.pdf', 100)]]
+        )->assertStatus(201);
+
+        // Approval must come from a coordinator OTHER than the submitter —
+        // self-approval is refused (ExpensePolicy::approve()).
+        $approvingCoordinator = User::factory()->create(['org_id' => $this->org->id, 'role' => 'coordinator']);
+        Sanctum::actingAs($approvingCoordinator, ['*']);
+        $this->putJson("/api/v1/projects/{$this->project->id}/finance/expenses/{$expenseId}/approve")->assertStatus(200);
+
+        $accountant = User::factory()->create(['org_id' => $this->org->id, 'role' => 'accountant']);
+        Sanctum::actingAs($accountant, ['*']);
+        $this->putJson("/api/v1/projects/{$this->project->id}/finance/expenses/{$expenseId}/validate")->assertStatus(200);
+
+        $accountantView = $this->getJson("/api/v1/projects/{$this->project->id}/finance/expenses?status=validated")->json('data.0');
+        $this->assertNotNull($accountantView['attachments'][0]['url']);
+
+        $partner = User::factory()->create(['org_id' => $this->org->id, 'role' => 'partner']);
+        $this->project->members()->attach($partner->id);
+        Sanctum::actingAs($partner, ['*']);
+        $partnerView = $this->getJson("/api/v1/projects/{$this->project->id}/finance/expenses")->json('data.0');
+        $this->assertNotNull($partnerView['attachments'][0]['url']);
+
+        Sanctum::actingAs($this->coordinator, ['*']);
+        $coordinatorView = $this->getJson("/api/v1/projects/{$this->project->id}/finance/expenses?status=validated")->json('data.0');
+        $this->assertArrayNotHasKey('url', $coordinatorView['attachments'][0]);
+        $this->assertArrayNotHasKey('file_path', $coordinatorView['attachments'][0]);
     }
 
     // ========== §6.3 — blocage du dépassement (hard cap) ==========

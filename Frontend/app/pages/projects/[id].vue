@@ -53,6 +53,9 @@
       </div>
       <p v-if="reportError" class="text-xs font-medium" style="color:#ba1a1a">{{ reportError }}</p>
 
+      <!-- A8 — Score de santé du projet (présentation inversée de risk_score). -->
+      <ProjectHealthScore :project-id="project.id" :risk-score="project.risk_score" />
+
       <!-- Plan §1.5 — bloc "Informations administratives" : budget, dates,
            statut, type. Les champs étaient déjà en base mais jamais affichés
            sur la fiche (seulement sur les cartes de la liste). -->
@@ -210,7 +213,7 @@
         </div>
 
         <!-- Formulaire création/édition d'objectif -->
-        <div v-if="goalFormOpen" class="card-sm space-y-3 mb-4">
+        <div v-if="goalFormOpen" data-goal-form-anchor class="card-sm space-y-3 mb-4">
           <h3 class="text-sm font-semibold text-on-surface">{{ editingGoalId ? "Modifier l'objectif" : 'Nouvel objectif' }}</h3>
           <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
             <div class="md:col-span-2">
@@ -471,13 +474,21 @@
             <div v-if="!editingActivityId" class="md:col-span-2">
               <label class="block text-xs font-semibold text-on-surface mb-1.5">Objectif — Résultat Attendu (obligatoire)</label>
               <!-- Plan §E — seuls les objectifs de niveau "Résultat Attendu"
-                   peuvent recevoir une activité (contrainte API §E). -->
-              <select v-model="activityForm.goal_id" class="input-field" :disabled="!resultLevelGoals.length">
+                   peuvent recevoir une activité (contrainte API §E). La liste
+                   affiche TOUS les objectifs du projet, tous sélectionnables :
+                   choisir un objectif d'un autre niveau déclenche une
+                   proposition de le promouvoir en "Résultat Attendu" plutôt
+                   que de le laisser inatteignable derrière une option grisée. -->
+              <select v-model="activityForm.goal_id" class="input-field" :disabled="!goals.length" @change="onActivityGoalPicked">
                 <option value="" disabled>Choisir un objectif...</option>
-                <option v-for="goal in resultLevelGoals" :key="goal.id" :value="goal.id">{{ goal.title }}</option>
+                <option v-for="goal in goals" :key="goal.id" :value="goal.id">{{ goal.title }}{{ goal.level && goal.level !== 'result' ? ` (${goalLevelLabel(goal.level)})` : '' }}</option>
               </select>
-              <p v-if="goals.length && !resultLevelGoals.length" class="text-xs mt-1" style="color:#8a9099">
-                Aucun objectif de niveau "Résultat Attendu" — créez-en un, ou laissez le niveau par défaut lors de la création d'un objectif.
+              <p v-if="!goals.length" class="text-xs mt-1" style="color:#8a9099">
+                Ce projet n'a pas encore d'objectif.
+                <button type="button" class="font-semibold underline" style="color:#16215a" @click="createResultGoalFromActivity">Créer un objectif de résultat</button>
+              </p>
+              <p v-else class="text-xs mt-1" style="color:#8a9099">
+                Seul un objectif "Résultat Attendu" peut être utilisé ici — en choisir un autre niveau vous proposera de le convertir.
               </p>
             </div>
             <div v-if="!editingActivityId">
@@ -600,6 +611,7 @@
               <span class="badge text-xs" :class="statusBadge(activity.status)">{{ statusLabel(activity.status) }}</span>
             </div>
             <p v-if="activity.goal_title" class="text-[10px]" style="color:#4a8fa8">Objectif : {{ activity.goal_title }}</p>
+            <p v-if="activity.budget_line?.category" class="text-[10px]" style="color:#8a9099">Ligne budgétaire : {{ activity.budget_line.category }}</p>
             <p class="text-xs" style="color:#8a9099">{{ formatDate(activity.start_date) }} → {{ formatDate(activity.end_date) }}</p>
 
             <AIAssistantButton v-if="isLate(activity)" context-type="activity" :context-id="activity.id" label="Rattraper ce retard" />
@@ -831,10 +843,69 @@
         </div>
       </div>
 
+      <!-- A5 — Tableau de bord prédictif : rassemble les AIRecommendation déjà
+           calculées (retard prévisible, KPI hors trajectoire, réduction
+           budgétaire suggérée, risque d'échec) dans un seul écran dédié,
+           plutôt que dispersées dans le panneau "Insights IA" du dashboard.
+           Aucun nouveau calcul — uniquement une présentation. -->
+      <div v-if="activeSection === 'predictions'" class="card">
+        <div class="flex items-center justify-between mb-4">
+          <h2 class="font-display font-semibold text-sm text-on-surface">Tableau de bord prédictif</h2>
+          <button class="text-xs font-semibold hover:underline" style="color:#16215a" :disabled="loadingPredictions" @click="loadPredictions">
+            {{ loadingPredictions ? 'Actualisation...' : 'Actualiser' }}
+          </button>
+        </div>
+        <p v-if="loadingPredictions" class="text-xs" style="color:#8a9099">Chargement...</p>
+        <p v-else-if="!predictions.length" class="text-xs" style="color:#8a9099">
+          Aucune prédiction active — recalculées chaque nuit à partir de l'avancement réel du projet.
+        </p>
+        <div v-else class="grid grid-cols-1 md:grid-cols-2 gap-3">
+          <div v-for="p in predictions" :key="p.id" class="p-4 rounded-xl" style="border:1px solid #e7e8ea">
+            <div class="flex items-center justify-between gap-2 mb-2">
+              <span class="badge text-xs" :class="predictionBadge(p.parsed.priority)">{{ p.parsed.priority }}</span>
+              <span class="text-[10px]" style="color:#8a9099">{{ Math.round((p.confidence || 0) * 100) }}% de confiance</span>
+            </div>
+            <p class="text-sm font-semibold" style="color:#16215a">{{ p.parsed.title }}</p>
+            <p class="text-xs mt-1" style="color:#8a9099">{{ p.parsed.description }}</p>
+            <div class="flex justify-end mt-3">
+              <button
+                v-if="predictionActionTab(p)"
+                class="text-xs font-semibold hover:underline"
+                style="color:#4a8fa8"
+                @click="activeSection = predictionActionTab(p)"
+              >{{ predictionActionLabel(p) }}</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
       <div v-if="activeSection === 'calendar'" class="card">
         <h2 class="font-display font-semibold text-sm text-on-surface mb-4">Calendrier des activités</h2>
         <MonthCalendar :items="calendarItems" />
       </div>      <!-- Discussion du projet (portée depuis activities.vue) -->
+      <!-- A1 — "Climat bénéficiaires" : répartition du sentiment des
+           retours des 30 derniers jours, chargée à la demande au premier
+           passage sur cet onglet. -->
+      <div v-if="activeSection === 'discussion' && sentimentSummary" class="card">
+        <h2 class="font-display font-semibold text-sm text-on-surface mb-3">Climat des échanges (30 derniers jours)</h2>
+        <div v-if="sentimentSummary.total_analyzed === 0" class="text-xs" style="color:#8a9099">Pas encore assez de retours analysés.</div>
+        <template v-else>
+          <div class="flex flex-wrap gap-4 mb-3">
+            <span class="text-xs"><span class="font-mono-label font-bold" style="color:#2e7d32">{{ sentimentSummary.counts.positive }}</span> positifs</span>
+            <span class="text-xs"><span class="font-mono-label font-bold" style="color:#8a9099">{{ sentimentSummary.counts.neutral }}</span> neutres</span>
+            <span class="text-xs"><span class="font-mono-label font-bold" style="color:#c9963a">{{ sentimentSummary.counts.negative }}</span> négatifs</span>
+            <span class="text-xs"><span class="font-mono-label font-bold" style="color:#ba1a1a">{{ sentimentSummary.counts.tense }}</span> tendus</span>
+          </div>
+          <div v-if="sentimentSummary.needs_attention.length" class="space-y-1.5">
+            <p class="text-[10px] font-semibold uppercase tracking-wide" style="color:#8a9099">À surveiller</p>
+            <p v-for="item in sentimentSummary.needs_attention" :key="item.id" class="text-xs" style="color:#16215a">
+              <span class="badge text-[10px]" :class="item.sentiment === 'tense' ? 'badge-error' : 'badge-warning'">{{ item.sentiment === 'tense' ? 'Tendu' : 'Négatif' }}</span>
+              {{ item.excerpt }} <span style="color:#8a9099">— {{ item.author }}</span>
+            </p>
+          </div>
+        </template>
+      </div>
+
       <div v-if="activeSection === 'discussion'" id="comments" class="card">
         <h2 class="font-display font-semibold text-sm text-on-surface mb-4">Discussion</h2>
         <CommentsPanel :endpoint="`/v1/projects/${project.id}/comments`" />
@@ -1003,6 +1074,7 @@ const assigneeIdsByActivity = ref({})
     { key: 'objectives', label: 'Objectifs' },
     { key: 'activities', label: 'Activités' },
     { key: 'logframe', label: 'Cadre logique' },
+    { key: 'predictions', label: 'Prédictions' },
     { key: 'calendar', label: 'Calendrier' },
     { key: 'discussion', label: 'Discussion' },
   ]
@@ -1017,7 +1089,83 @@ watch(activeSection, (section) => {
     logframeLoaded.value = true
     loadLogframe()
   }
+  if (section === 'predictions' && !predictionsLoaded.value) {
+    predictionsLoaded.value = true
+    loadPredictions()
+  }
+  if (section === 'discussion' && !sentimentLoaded.value) {
+    sentimentLoaded.value = true
+    loadSentimentSummary()
+  }
 })
+
+// A1 — climat bénéficiaires, chargé à la demande au premier passage sur l'onglet Discussion.
+const sentimentLoaded = ref(false)
+const sentimentSummary = ref(null)
+const loadSentimentSummary = async () => {
+  try {
+    const res = await apiFetch(`/v1/projects/${route.params.id}/comments/sentiment-summary`)
+    sentimentSummary.value = res.data || null
+  } catch {
+    sentimentSummary.value = null
+  }
+}
+
+// A5 — Tableau de bord prédictif : ne garde que les 4 types de recommandation
+// réellement prédictifs (App\Console\Commands\ScanProjectPredictions), pas
+// les autres types d'AIRecommendation qui pourraient exister par ailleurs.
+const PREDICTIVE_TYPES = ['general_insight', 'activity_delay', 'budget_warning', 'kpi_trend']
+const predictionsLoaded = ref(false)
+const loadingPredictions = ref(false)
+const predictions = ref([])
+
+const parsePredictionContent = (content) => {
+  try {
+    const parsed = typeof content === 'string' ? JSON.parse(content) : content
+    return {
+      title: parsed?.title || 'Prédiction',
+      description: parsed?.description || '',
+      priority: (parsed?.priority || 'MEDIUM').toUpperCase(),
+    }
+  } catch {
+    return { title: 'Prédiction', description: String(content || ''), priority: 'MEDIUM' }
+  }
+}
+
+const loadPredictions = async () => {
+  loadingPredictions.value = true
+  try {
+    const res = await apiFetch(`/v1/projects/${route.params.id}/ai/recommendations`)
+    const rows = res.data?.data || res.data || []
+    predictions.value = rows
+      .filter(r => PREDICTIVE_TYPES.includes(r.type) && !r.read_at)
+      .map(r => ({ ...r, parsed: parsePredictionContent(r.content) }))
+  } catch {
+    predictions.value = []
+  } finally {
+    loadingPredictions.value = false
+  }
+}
+
+const predictionBadge = (priority) => ({
+  CRITICAL: 'badge-error',
+  HIGH: 'badge-warning',
+  MEDIUM: 'badge-brand',
+}[priority] || 'badge-neutral')
+
+// Un clic "Revoir le planning/le budget" doit amener directement à l'onglet
+// concerné plutôt que de laisser la prédiction comme simple constat.
+const predictionActionTab = (p) => ({
+  activity_delay: 'activities',
+  budget_warning: 'objectives',
+  kpi_trend: 'objectives',
+}[p.type] || null)
+
+const predictionActionLabel = (p) => ({
+  activity_delay: 'Revoir le planning',
+  budget_warning: 'Revoir le budget',
+  kpi_trend: 'Revoir les indicateurs',
+}[p.type] || 'Revoir')
 
 // ── KPI Activités & Délais (onglet Activités) ────────────────────────────
 // loadingActivityKpis starts true so the stat row shows "Chargement..."
@@ -1287,6 +1435,20 @@ const openCreateGoal = () => {
   goalFormOpen.value = true
 }
 
+// Sortie de secours depuis le formulaire d'activité bloqué (menu "Objectif"
+// désactivé faute de "Résultat Attendu") : Objectifs et Activités sont deux
+// sections distinctes de la page, pas visibles en même temps — sans ce
+// raccourci l'utilisateur reste coincé devant un menu désactivé sans savoir
+// où aller pour le débloquer.
+const createResultGoalFromActivity = () => {
+  activityFormOpen.value = false
+  activeSection.value = 'objectives'
+  openCreateGoal()
+  nextTick(() => {
+    document.querySelector('[data-goal-form-anchor]')?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+  })
+}
+
 const openEditGoal = (goal) => {
   editingGoalId.value = goal.id
   goalForm.title = goal.title || goal.name || ''
@@ -1503,6 +1665,34 @@ const openCreateActivity = () => {
     ? ''
     : "Créez d'abord un objectif de niveau \"Résultat Attendu\" dans l'onglet Objectifs — une activité doit obligatoirement en dépendre."
   activityFormOpen.value = true
+}
+
+// Choisir un objectif d'un niveau incompatible propose une conversion
+// immédiate plutôt qu'un blocage silencieux — évite le détour par l'onglet
+// Objectifs pour ce qui n'est qu'un changement d'un seul champ.
+const onActivityGoalPicked = async () => {
+  const goal = goals.value.find((g) => g.id === activityForm.goal_id)
+  if (!goal || !goal.level || goal.level === 'result') return
+
+  const confirmed = await useConfirm().confirm({
+    title: `Convertir "${goal.title}" en objectif de résultat ?`,
+    description: `Cet objectif est actuellement de niveau "${goalLevelLabel(goal.level)}". Seul le niveau "Résultat Attendu" peut porter des activités — le convertir pour l'utiliser ici ?`,
+    confirmLabel: 'Convertir et utiliser',
+    color: 'neutral',
+  })
+  if (!confirmed) {
+    activityForm.goal_id = ''
+    return
+  }
+  try {
+    await apiFetch(`/v1/projects/${route.params.id}/goals/${goal.id}`, { method: 'PUT', body: { level: 'result' } })
+    await loadGoals()
+    activityForm.goal_id = goal.id
+    activityFormError.value = ''
+  } catch (error) {
+    alert(error?.data?.message || 'Impossible de convertir cet objectif.')
+    activityForm.goal_id = ''
+  }
 }
 
 const openEditActivity = (activity) => {

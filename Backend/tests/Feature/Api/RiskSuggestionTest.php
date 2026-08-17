@@ -42,16 +42,25 @@ class RiskSuggestionTest extends TestCase
         return $user;
     }
 
-    public function test_ai_service_generates_one_suggestion_per_project_type_risk_category(): void
+    public function test_ai_service_generates_curated_concrete_suggestions_for_the_project_type(): void
     {
         $suggestions = app(AIService::class)->generateRiskSuggestions($this->project);
 
-        // config/project_types.php 'intervention_terrain' has 4 risk_categories.
-        $this->assertCount(4, $suggestions);
-        $this->assertSame('Sécurité', $suggestions[0]['category']);
-        $this->assertEquals(3, $suggestions[0]['probability']);
-        $this->assertEquals(3, $suggestions[0]['impact']);
+        // Demo mode (no AI key configured in tests) falls back to
+        // AIService::mockRiskSuggestions()'s curated list for
+        // 'intervention_terrain' — 3 concrete, specific entries, not one
+        // generic "Risque {catégorie} lié au type de projet" per category.
+        $this->assertCount(3, $suggestions);
+        $this->assertSame('Climatique', $suggestions[0]['category']);
+        $this->assertStringContainsString('saison des pluies', $suggestions[0]['title']);
+        $this->assertEquals(4, $suggestions[0]['probability']);
+        $this->assertEquals(4, $suggestions[0]['impact']);
         $this->assertNotEmpty($suggestions[0]['justification']);
+        // Every suggested category must belong to the type's own taxonomy.
+        $typeCategories = config('project_types.options.intervention_terrain.risk_categories');
+        foreach ($suggestions as $s) {
+            $this->assertContains($s['category'], $typeCategories);
+        }
     }
 
     public function test_creating_a_project_persists_risk_suggestions_via_the_dispatched_job(): void
@@ -95,9 +104,9 @@ class RiskSuggestionTest extends TestCase
         (new GenerateRiskSuggestionsJob($this->project->id))->handle(app(AIService::class));
 
         $this->loginAs('coordinator');
-        $this->getJson("/api/v1/projects/{$this->project->id}/risks/suggestions")->assertStatus(200)->assertJsonCount(4, 'data');
-        $this->getJson("/api/v1/projects/{$this->project->id}/risks/suggestions")->assertStatus(200)->assertJsonCount(4, 'data');
-        $this->assertDatabaseCount('risk_suggestions', 4);
+        $this->getJson("/api/v1/projects/{$this->project->id}/risks/suggestions")->assertStatus(200)->assertJsonCount(3, 'data');
+        $this->getJson("/api/v1/projects/{$this->project->id}/risks/suggestions")->assertStatus(200)->assertJsonCount(3, 'data');
+        $this->assertDatabaseCount('risk_suggestions', 3);
     }
 
     public function test_accepting_a_suggestion_creates_a_real_risk_with_no_human_identified_by(): void
@@ -174,7 +183,7 @@ class RiskSuggestionTest extends TestCase
         $this->postJson("/api/v1/projects/{$this->project->id}/risks/generate-suggestions")->assertStatus(200);
 
         $this->assertDatabaseHas('risk_suggestions', ['id' => $accepted->id, 'status' => 'accepted']);
-        $this->assertDatabaseCount('risk_suggestions', 5); // 1 kept + 4 freshly regenerated
+        $this->assertDatabaseCount('risk_suggestions', 4); // 1 kept + 3 freshly regenerated
     }
 
     // ── Partie E: suggestions are keyed off project_type, not sector ───────
@@ -207,7 +216,8 @@ class RiskSuggestionTest extends TestCase
         $this->putJson("/api/v1/projects/{$typeless->id}", ['project_type' => 'advocacy'])->assertStatus(200);
 
         $this->postJson("/api/v1/projects/{$typeless->id}/risks/generate-suggestions")->assertStatus(200);
-        $this->assertDatabaseCount('risk_suggestions', 3);
+        // 'advocacy' has 2 curated mockRiskSuggestions() entries.
+        $this->assertDatabaseCount('risk_suggestions', 2);
     }
 
     public function test_legacy_project_without_a_type_still_works_normally_for_everything_else(): void

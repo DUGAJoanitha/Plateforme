@@ -48,6 +48,10 @@ class Risk extends Model
         'impact',
         'score',
         'mitigation',
+        // A7/B5 — comment ce risque a été réellement résolu, pour nourrir
+        // les recommandations sur un futur risque similaire (voir
+        // AIService::findSimilarResolvedRisks()).
+        'resolution_note',
         'status',
         'owner_id',
         'identified_by',

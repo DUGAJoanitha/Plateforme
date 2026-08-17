@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:file_picker/file_picker.dart';
@@ -57,8 +58,14 @@ class _FieldFormScreenState extends State<FieldFormScreen> {
   @override
   void initState() {
     super.initState();
+    // schema_json normally arrives already decoded (FieldForm's Eloquent
+    // 'json' cast makes it a genuine nested object in the API response), but
+    // parse it defensively if it ever shows up pre-stringified instead of
+    // silently dropping every field.
     final schema = widget.form['schema_json'];
-    final schemaMap = schema is String ? {} : (schema as Map<String, dynamic>? ?? {});
+    final schemaMap = schema is String
+        ? (jsonDecode(schema) as Map<String, dynamic>? ?? {})
+        : (schema as Map<String, dynamic>? ?? {});
     _fields = ((schemaMap['fields'] as List?) ?? []).cast<Map<String, dynamic>>();
     _captureLocation();
   }

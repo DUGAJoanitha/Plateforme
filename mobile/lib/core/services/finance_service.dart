@@ -39,6 +39,20 @@ class FinanceService {
     return ((res['data'] as List?) ?? []).cast<Map<String, dynamic>>();
   }
 
+  /// B/C — OCR de facture : lit la photo, renvoie {amount, vendor, date,
+  /// suggested_budget_line_id, confidence} SANS rien enregistrer côté
+  /// serveur — l'agent reste maître de corriger avant de soumettre
+  /// réellement via submitExpense(). Retourne null en mode démo (aucune
+  /// clé IA configurée) ou si la lecture échoue — jamais un montant inventé.
+  Future<Map<String, dynamic>?> scanInvoice(int projectId, String photoPath) async {
+    final res = await _client.postMultipart(
+      '/v1/projects/$projectId/finance/invoices/extract',
+      fields: const {},
+      files: {'photo': [photoPath]},
+    ) as Map<String, dynamic>;
+    return res['data'] as Map<String, dynamic>?;
+  }
+
   Future<Map<String, dynamic>> submitExpense({
     required int projectId,
     required int budgetLineId,

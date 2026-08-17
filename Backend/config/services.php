@@ -42,4 +42,21 @@ return [
         'key' => env('OPENAI_API_KEY'),
     ],
 
+    // Module 4 (vision par ordinateur anti-fraude) — microservice de
+    // détection d'objets, typiquement un YOLOv8 exposé en HTTP. Optionnel :
+    // s'il n'est pas configuré, AIService retombe sur le modèle de vision
+    // généraliste (Gemini/OpenAI) déjà utilisé par le reste du module, et
+    // en l'absence de celui-ci sur le mode démo (aucun comptage inventé).
+    //
+    // Contrat attendu (POST multipart, champ de fichier `image`) :
+    //   { "persons": 12, "faces": [{"x":0.11,"y":0.24,"w":0.06,"h":0.09}] }
+    // `persons` = nombre de personnes détectées ; `faces` = boîtes de visages
+    // en coordonnées NORMALISÉES (0-1, origine en haut à gauche), utilisées
+    // pour le floutage RGPD (App\Services\FaceBlurService).
+    'vision' => [
+        'detector_url' => env('VISION_DETECTOR_URL'),
+        'detector_token' => env('VISION_DETECTOR_TOKEN'),
+        'detector_timeout' => (int) env('VISION_DETECTOR_TIMEOUT', 30),
+    ],
+
 ];

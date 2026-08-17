@@ -18,6 +18,13 @@ class Comment extends Model
         'activity_id',
         'author_id',
         'content',
+        // A1 — analyse de sentiment, écrite par AnalyzeCommentSentimentJob.
+        'sentiment',
+        'sentiment_analyzed_at',
+    ];
+
+    protected $casts = [
+        'sentiment_analyzed_at' => 'datetime',
     ];
 
     public function project(): BelongsTo

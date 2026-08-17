@@ -331,8 +331,8 @@
           <div class="card space-y-4">
             <h3 class="text-base font-bold text-on-surface">Validation des dépenses</h3>
             <p class="text-xs" style="color:#8a9099">
-              Seuil purement informationnel : au-delà de ce montant, le coordinateur du projet reçoit une notification
-              « pour information ». La validation reste, dans tous les cas, du ressort exclusif du comptable.
+              Seuil purement informationnel : au-delà de ce montant, le comptable reçoit une notification
+              « pour information » dès la soumission. La validation reste, dans tous les cas, de son ressort exclusif.
             </p>
             <div class="flex items-center gap-3">
               <input v-model.number="validationRule.threshold_amount" type="number" step="25" class="input-field" style="max-width:200px" />
@@ -340,8 +340,26 @@
                 <input v-model="validationRule.active" type="checkbox" />
                 Actif
               </label>
-              <button class="btn-secondary" style="padding:8px 16px;font-size:12px" @click="saveValidationRule">Enregistrer</button>
             </div>
+            <!-- Plan §H — second, higher informational threshold: notifies
+                 super_admin (direction) in addition to the accountant's own
+                 heads-up above. Never a new approval step. -->
+            <div class="pt-2" style="border-top:1px solid #e7e8ea">
+              <p class="text-xs font-semibold mb-1" style="color:#16215a">Seuil d'alerte direction (optionnel)</p>
+              <p class="text-xs mb-2" style="color:#8a9099">
+                Au-delà de ce second montant, plus élevé, la direction (super-administrateurs) reçoit aussi une notification
+                « pour information ». Laissez vide pour désactiver.
+              </p>
+              <input
+                v-model.number="validationRule.director_alert_threshold"
+                type="number"
+                step="25"
+                class="input-field"
+                style="max-width:200px"
+                placeholder="Désactivé"
+              />
+            </div>
+            <button class="btn-secondary" style="padding:8px 16px;font-size:12px" @click="saveValidationRule">Enregistrer</button>
           </div>
 
           <div class="card space-y-3">
@@ -354,6 +372,20 @@
             </div>
             <p class="text-xs" style="color:#8a9099">
               {{ aiStatus.mock ? "Aucune clé API IA configurée : les analyses utilisent des données de démonstration." : "Les analyses IA appellent réellement ce provider." }}
+            </p>
+            <!-- Module 4 — le détecteur d'objets (YOLOv8) est indépendant du
+                 provider LLM : il conditionne à lui seul le comptage des
+                 bénéficiaires sur photo et le floutage RGPD des visages. -->
+            <p class="text-xs" style="color:#8a9099">
+              Vision par ordinateur :
+              <span :style="`color:${aiStatus.object_detector ? '#2e7d32' : '#c9963a'}`">
+                {{ aiStatus.object_detector ? 'détecteur dédié configuré' : 'aucun détecteur dédié' }}
+              </span>
+              — {{ aiStatus.object_detector
+                ? "comptage des bénéficiaires et floutage des visages assurés par le détecteur."
+                : (aiStatus.mock
+                  ? "sans détecteur ni clé IA, aucun comptage n'est produit et les visages ne sont pas floutés automatiquement."
+                  : "le modèle de vision du provider prend le relais pour le comptage et le floutage.") }}
             </p>
           </div>
         </section>
@@ -662,8 +694,8 @@ const organisation = ref({})
 const orgForm = ref({ sector: '' })
 const orgMessage = ref('')
 const sectorOptions = ref([])
-const validationRule = ref({ threshold_amount: 0, active: true })
-const aiStatus = ref({ provider: null, model: null, mock: true })
+const validationRule = ref({ threshold_amount: 0, director_alert_threshold: null, active: true })
+const aiStatus = ref({ provider: null, model: null, mock: true, object_detector: false })
 
 const loadOrganisation = async () => {
   const orgId = currentUser.value.organisation?.id

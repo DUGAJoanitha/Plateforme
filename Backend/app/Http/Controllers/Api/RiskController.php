@@ -5,9 +5,12 @@ namespace App\Http\Controllers\Api;
 use App\Concerns\AuthorizesOrganisation;
 use App\Http\Resources\RiskResource;
 use App\Jobs\GenerateRiskMitigationPlanJob;
+use App\Jobs\GenerateRiskMitigationRecommendationJob;
 use App\Jobs\GenerateRiskSuggestionsJob;
+use App\Models\AIRecommendation;
 use App\Models\Project;
 use App\Models\Risk;
+use App\Models\RiskScoreHistory;
 use App\Models\RiskSuggestion;
 use App\Services\AIService;
 use App\Services\NotificationService;
@@ -36,7 +39,7 @@ class RiskController extends \App\Http\Controllers\Controller
         $this->authorize('viewAny', [Risk::class, $project]);
 
         return response()->json([
-            'data' => RiskResource::collection($project->risks()->latest()->get()),
+            'data' => RiskResource::collection($project->risks()->with('owner:id,name')->latest()->get()),
         ]);
     }
 
@@ -72,7 +75,11 @@ class RiskController extends \App\Http\Controllers\Controller
         // before the response is built); on a real queue it's a no-op here —
         // mitigation is still null in the response, filled in moments later.
         GenerateRiskMitigationPlanJob::dispatch($risk->id);
-        $risk->refresh();
+        // Module 3 — un risque déclaré d'emblée orange/rouge doit produire sa
+        // carte de recommandation immédiatement, sans attendre une
+        // réévaluation ultérieure.
+        $this->dispatchMitigationRecommendation($risk);
+        $risk->refresh()->load('owner:id,name');
 
         if ($risk->getRiskLevel() === 'CRITICAL') {
             $this->notifications->notifyOrgRoles(
@@ -97,7 +104,7 @@ class RiskController extends \App\Http\Controllers\Controller
         $this->authorizeProject($risk->project);
         $this->authorize('view', $risk);
 
-        $risk->load('histories.changedBy:id,name');
+        $risk->load(['histories.changedBy:id,name', 'owner:id,name']);
 
         return response()->json([
             'data' => new RiskResource($risk),
@@ -119,6 +126,9 @@ class RiskController extends \App\Http\Controllers\Controller
             'status' => [Rule::in(['identified', 'monitoring', 'mitigated', 'occurred', 'closed'])],
             'owner_id' => 'nullable|exists:users,id',
             'status_change_note' => 'nullable|string',
+            // A7/B5 — jamais requis côté serveur (voir la migration), mais
+            // encouragé côté formulaire lors d'une clôture/mitigation.
+            'resolution_note' => 'nullable|string',
         ]);
 
         // Transient — read by Risk's updated() hook to log RiskHistory, never itself persisted.
@@ -126,7 +136,25 @@ class RiskController extends \App\Http\Controllers\Controller
         unset($validated['status_change_note']);
 
         $wasCritical = $risk->getRiskLevel() === 'CRITICAL';
+        $wasSevere = $risk->score >= Risk::HIGH_THRESHOLD;
         $risk->update($validated);
+
+        // Module 3 — la carte de recommandation apparaît au PASSAGE à
+        // l'orange/rouge, pas à chaque enregistrement d'un risque déjà grave
+        // (le coordinateur qui corrige une faute de frappe sur un risque
+        // critique ne doit pas se voir renotifier).
+        if (!$wasSevere) {
+            $this->dispatchMitigationRecommendation($risk);
+        }
+
+        // Symétrique : la condition qui a fait naître la carte n'existe plus
+        // (risque redescendu sous le seuil, atténué ou clôturé) — on la lève
+        // au lieu de la laisser traîner en attente d'une décision devenue
+        // sans objet, exactement comme AIRecommendation::resolveFor() le fait
+        // déjà pour les recommandations du scan nocturne.
+        if ($risk->score < Risk::HIGH_THRESHOLD || in_array($risk->status, ['mitigated', 'closed'], true)) {
+            AIRecommendation::resolveFor($risk->project, GenerateRiskMitigationRecommendationJob::SOURCE_TYPE, $risk->id);
+        }
 
         if (!$wasCritical && $risk->getRiskLevel() === 'CRITICAL') {
             $this->notifications->notifyOrgRoles(
@@ -142,7 +170,7 @@ class RiskController extends \App\Http\Controllers\Controller
 
         return response()->json([
             'message' => 'Risque mis à jour',
-            'data' => new RiskResource($risk),
+            'data' => new RiskResource($risk->load('owner:id,name')),
         ]);
     }
 
@@ -169,6 +197,25 @@ class RiskController extends \App\Http\Controllers\Controller
                     ->where('score', '>=', Risk::HIGH_THRESHOLD)
                     ->count(),
             ],
+        ]);
+    }
+
+    /**
+     * GET /v1/projects/{project}/risks/score-history — B2 : courbe de
+     * tendance du risque. RiskScoreHistory est déjà alimentée chaque nuit
+     * par le cron predictions:scan (Project::recordRiskScore()) — cet
+     * endpoint ne fait qu'exposer une série déjà stockée, aucun nouveau calcul.
+     */
+    public function scoreHistory(Project $project): JsonResponse
+    {
+        $this->authorizeProject($project);
+        $this->authorize('viewAny', [Risk::class, $project]);
+
+        return response()->json([
+            'data' => RiskScoreHistory::where('project_id', $project->id)
+                ->orderBy('created_at')
+                ->limit(180)
+                ->get(['risk_score', 'risk_level', 'factors', 'created_at']),
         ]);
     }
 
@@ -261,6 +308,7 @@ class RiskController extends \App\Http\Controllers\Controller
         ])->refresh();
 
         GenerateRiskMitigationPlanJob::dispatch($risk->id);
+        $this->dispatchMitigationRecommendation($risk);
         $risk->refresh();
 
         $suggestion->update(['status' => $wasModified ? 'modified' : 'accepted']);
@@ -269,6 +317,113 @@ class RiskController extends \App\Http\Controllers\Controller
             'message' => 'Risque créé à partir de la suggestion IA',
             'data' => new RiskResource($risk),
         ], 201);
+    }
+
+    /**
+     * Module 3 — un risque orange (HIGH) ou rouge (CRITICAL) déclenche la
+     * consultation de la base de connaissances historique. En dessous du
+     * seuil, rien : un risque faible n'a pas besoin qu'on mobilise
+     * l'expérience passée de toute l'organisation.
+     */
+    private function dispatchMitigationRecommendation(Risk $risk): void
+    {
+        if ($risk->score >= Risk::HIGH_THRESHOLD) {
+            GenerateRiskMitigationRecommendationJob::dispatch($risk->id);
+        }
+    }
+
+    /**
+     * GET /v1/projects/{project}/risks/mitigation-recommendations — les
+     * cartes en attente de décision du coordinateur, une par risque.
+     * Endpoint dédié plutôt qu'un champ de plus sur RiskResource : la liste
+     * des risques est chargée à chaque affichage de la page, alors que ces
+     * cartes sont rares, et les rattacher à la ressource imposerait une
+     * requête par risque (N+1) pour un encart le plus souvent vide.
+     */
+    public function mitigationRecommendations(Project $project): JsonResponse
+    {
+        $this->authorizeProject($project);
+        $this->authorize('viewAny', [Risk::class, $project]);
+
+        $recommendations = AIRecommendation::where('project_id', $project->id)
+            ->where('source_type', GenerateRiskMitigationRecommendationJob::SOURCE_TYPE)
+            ->whereNull('read_at')
+            ->orderByDesc('generated_at')
+            ->get()
+            ->map(fn (AIRecommendation $recommendation) => [
+                'id' => $recommendation->id,
+                'confidence' => $recommendation->confidence,
+                'generated_at' => $recommendation->generated_at,
+                ...(json_decode($recommendation->content, true) ?? []),
+            ]);
+
+        return response()->json(['data' => $recommendations]);
+    }
+
+    /**
+     * POST /v1/risks/{risk}/apply-recommendation — « Souhaitez-vous
+     * appliquer cette mesure ? », réponse oui : la mesure éprouvée devient
+     * le plan de mitigation du risque et la carte disparaît.
+     *
+     * Le plan précédent n'est pas silencieusement écrasé — il est conservé
+     * en préambule dans le champ mitigation. Le plan généré à la création
+     * peut contenir des éléments propres à ce risque-ci que la mesure
+     * historique ne couvre pas ; les perdre sur un clic serait une perte de
+     * données que rien ne permettrait de rattraper.
+     */
+    public function applyRecommendation(Risk $risk): JsonResponse
+    {
+        $this->authorizeProject($risk->project);
+        $this->authorize('update', $risk);
+
+        $recommendation = AIRecommendation::where('project_id', $risk->project_id)
+            ->where('source_type', GenerateRiskMitigationRecommendationJob::SOURCE_TYPE)
+            ->where('source_id', $risk->id)
+            ->whereNull('read_at')
+            ->latest('generated_at')
+            ->first();
+
+        if (!$recommendation) {
+            abort(404, 'Aucune recommandation en attente pour ce risque.');
+        }
+
+        $content = json_decode($recommendation->content, true) ?? [];
+        $action = trim((string) ($content['recommended_action'] ?? ''));
+
+        if ($action === '') {
+            abort(422, 'Cette recommandation ne contient aucune mesure applicable.');
+        }
+
+        $previous = trim((string) $risk->mitigation);
+        $applied = "Mesure éprouvée appliquée : {$action}";
+
+        $risk->update([
+            'mitigation' => $previous === '' ? $applied : "{$applied}\n\nPlan précédent : {$previous}",
+        ]);
+
+        $recommendation->markAsRead();
+
+        return response()->json([
+            'message' => 'Mesure appliquée au plan de mitigation',
+            'data' => new RiskResource($risk->load('owner:id,name')),
+        ]);
+    }
+
+    /**
+     * POST /v1/risks/{risk}/dismiss-recommendation — réponse non. La carte
+     * est marquée lue (donc retirée de l'écran) sans rien modifier sur le
+     * risque. Distinct de applyRecommendation() côté journal : la
+     * recommandation reste consultable en base, seul son statut « en attente
+     * de décision » disparaît.
+     */
+    public function dismissRecommendation(Risk $risk): JsonResponse
+    {
+        $this->authorizeProject($risk->project);
+        $this->authorize('update', $risk);
+
+        AIRecommendation::resolveFor($risk->project, GenerateRiskMitigationRecommendationJob::SOURCE_TYPE, $risk->id);
+
+        return response()->json(['message' => 'Recommandation écartée']);
     }
 
     /**

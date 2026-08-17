@@ -24,6 +24,7 @@ class RiskResource extends JsonResource
             'mitigation' => $this->mitigation,
             'status' => $this->status,
             'owner_id' => $this->owner_id,
+            'owner' => $this->whenLoaded('owner', fn () => $this->owner ? ['id' => $this->owner->id, 'name' => $this->owner->name] : null),
             'identified_by' => $this->identified_by,
             'identified_at' => $this->identified_at,
             'closed_at' => $this->closed_at,

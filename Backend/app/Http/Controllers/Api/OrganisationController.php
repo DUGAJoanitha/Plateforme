@@ -175,6 +175,10 @@ class OrganisationController extends \App\Http\Controllers\Controller
         return response()->json([
             'data' => [
                 'threshold_amount' => $rule?->threshold_amount ?? Organisation::DEFAULT_VALIDATION_THRESHOLD,
+                // Plan §H — second, higher informational threshold (direction
+                // heads-up). Null = disabled, unlike threshold_amount which
+                // always has a default.
+                'director_alert_threshold' => $rule?->director_alert_threshold,
                 'active' => $rule?->active ?? true,
             ],
         ]);
@@ -190,6 +194,7 @@ class OrganisationController extends \App\Http\Controllers\Controller
 
         $validated = $request->validate([
             'threshold_amount' => 'required|numeric|min:0',
+            'director_alert_threshold' => 'nullable|numeric|min:0',
             'active' => 'boolean',
         ]);
 

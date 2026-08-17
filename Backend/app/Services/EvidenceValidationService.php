@@ -30,7 +30,171 @@ class EvidenceValidationService
             $this->checkGpsPlausibility($submission),
             $this->checkPhotoMetadata($submission),
             $this->checkVisualPlausibility($submission),
+            $this->checkHeadcountCoherence($submission),
         ];
+    }
+
+    /**
+     * Module 4, point 3 — algorithme de cohérence : confronte le nombre de
+     * bénéficiaires DÉCLARÉ par l'agent au nombre de personnes réellement
+     * comptées sur la photo (AIService::estimateHeadcount()).
+     *
+     * Volontairement asymétrique. Sur-déclarer (« 40 participants » sur une
+     * photo qui en montre 12) est exactement le schéma de fraude que ce
+     * module existe pour attraper, et déclenche un signalement. L'inverse —
+     * plus de monde sur la photo que déclaré — est banal et sans intérêt
+     * frauduleux (passants, familles, personnes non éligibles au comptage) :
+     * il ne produit qu'un avertissement, jamais un blocage.
+     *
+     * La tolérance est à la fois relative (25 %) et absolue (2 personnes
+     * minimum) : sans le plancher absolu, « 3 déclarés / 4 comptés »
+     * dépasserait le seuil relatif alors que c'est du bruit de comptage.
+     */
+    private function checkHeadcountCoherence(FieldSubmission $submission): array
+    {
+        $declared = $this->declaredHeadcount($submission);
+
+        if ($declared === null) {
+            return ['check_type' => 'headcount_coherence', 'result' => 'pass', 'details' => ['reason' => 'no_declared_count']];
+        }
+
+        $estimate = $this->resolveHeadcountEstimate($submission);
+
+        if ($estimate === null) {
+            return [
+                'check_type' => 'headcount_coherence',
+                'result' => 'warning',
+                'details' => [
+                    'reason' => 'estimate_unavailable',
+                    'message' => "Comptage automatique indisponible sur la photo — la cohérence du nombre déclaré ({$declared}) n'a pas pu être vérifiée.",
+                ],
+            ];
+        }
+
+        $tolerance = max(2, (int) ceil($declared * 0.25));
+        $gap = $declared - $estimate['count'];
+
+        $details = [
+            'declared' => $declared,
+            'estimated' => $estimate['count'],
+            'confidence' => $estimate['confidence'],
+            'tolerance' => $tolerance,
+        ];
+
+        if (abs($gap) <= $tolerance) {
+            return ['check_type' => 'headcount_coherence', 'result' => 'pass', 'details' => $details];
+        }
+
+        if ($gap < 0) {
+            return [
+                'check_type' => 'headcount_coherence',
+                'result' => 'warning',
+                'details' => [
+                    ...$details,
+                    'message' => "La photo montre plus de personnes (~{$estimate['count']}) que le nombre déclaré ({$declared}).",
+                ],
+            ];
+        }
+
+        // Une estimation de faible confiance (foule dense, extérieur, plus de
+        // 30 personnes) ne suffit jamais à accuser quelqu'un de fraude — elle
+        // remonte comme avertissement dans la piste d'audit, sans bloquer.
+        if ($estimate['confidence'] === 'low') {
+            return [
+                'check_type' => 'headcount_coherence',
+                'result' => 'warning',
+                'details' => [
+                    ...$details,
+                    'message' => "Écart important entre le nombre déclaré ({$declared}) et le comptage sur la photo (~{$estimate['count']}), mais la confiance du comptage est faible — à vérifier manuellement.",
+                ],
+            ];
+        }
+
+        return [
+            'check_type' => 'headcount_coherence',
+            'result' => 'flagged',
+            'details' => [
+                ...$details,
+                'message' => "Le nombre de bénéficiaires déclaré ({$declared}) dépasse nettement le nombre de personnes comptées sur la photo (~{$estimate['count']}).",
+            ],
+        ];
+    }
+
+    /**
+     * Le nombre déclaré vient en priorité du champ que le formulaire
+     * lui-même désigne comme sa valeur numérique (FieldForm::kpi_value_field,
+     * déjà utilisé par FieldController::recordKpiMeasureFromSubmission()) —
+     * c'est la seule source explicitement configurée, donc la seule fiable.
+     * À défaut, on reconnaît les intitulés de champ usuels d'un comptage de
+     * personnes. Aucun des deux ne donne un nombre exploitable ⇒ null, et la
+     * vérification de cohérence ne s'applique tout simplement pas.
+     */
+    private function declaredHeadcount(FieldSubmission $submission): ?int
+    {
+        $data = $submission->data_json;
+        if (is_string($data)) {
+            $data = json_decode($data, true) ?? [];
+        }
+
+        if (!is_array($data) || $data === []) {
+            return null;
+        }
+
+        $configuredField = $submission->form?->kpi_value_field;
+        if ($configuredField) {
+            $value = data_get($data, $configuredField);
+            if (is_numeric($value) && $value >= 0) {
+                return (int) $value;
+            }
+        }
+
+        foreach ($data as $key => $value) {
+            if (is_numeric($value) && $value >= 0 && preg_match('/b[ée]n[ée]ficiaire|participant|personne|pr[ée]sent|effectif|headcount|attendance/i', (string) $key)) {
+                return (int) $value;
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * L'estimation est normalement produite par EstimateSubmissionHeadcountJob,
+     * mais rien ne garantit qu'il ait déjà tourné quand cette vérification
+     * s'exécute (les deux jobs sont dispatchés ensemble). On la calcule donc
+     * ici si elle manque, en la persistant : le job restant devient alors un
+     * no-op grâce à sa propre garde, et il n'y a jamais deux appels vision
+     * facturés pour la même photo.
+     */
+    private function resolveHeadcountEstimate(FieldSubmission $submission): ?array
+    {
+        if ($submission->photo_headcount_estimate !== null) {
+            return [
+                'count' => (int) $submission->photo_headcount_estimate,
+                'confidence' => $submission->photo_headcount_confidence ?? 'low',
+            ];
+        }
+
+        $photos = $submission->photos_json;
+        if (is_string($photos)) {
+            $photos = json_decode($photos, true) ?? [];
+        }
+
+        $firstPhoto = $photos[0] ?? null;
+        if (!$firstPhoto) {
+            return null;
+        }
+
+        $estimate = $this->aiService->estimateHeadcount($firstPhoto);
+        if ($estimate === null) {
+            return null;
+        }
+
+        $submission->update([
+            'photo_headcount_estimate' => $estimate['count'],
+            'photo_headcount_confidence' => $estimate['confidence'],
+        ]);
+
+        return $estimate;
     }
 
     private function checkDuplicatePhotos(FieldSubmission $submission): array
@@ -134,6 +298,14 @@ class EvidenceValidationService
         );
 
         $submission->update(['ai_flags' => $verdict]);
+
+        if ($verdict['result'] === 'unavailable') {
+            return [
+                'check_type' => 'ai_visual_analysis',
+                'result' => 'warning',
+                'details' => ['message' => $verdict['reason'] ?? "Vérification IA indisponible — à vérifier manuellement."],
+            ];
+        }
 
         if ($verdict['result'] !== 'flagged') {
             return ['check_type' => 'ai_visual_analysis', 'result' => 'pass', 'details' => []];

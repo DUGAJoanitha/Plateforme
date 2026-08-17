@@ -6,8 +6,10 @@ use App\Models\Activity;
 use App\Models\AIRecommendation;
 use App\Models\BudgetLine;
 use App\Models\KPI;
+use App\Models\Notification;
 use App\Models\Organisation;
 use App\Models\Project;
+use App\Models\User;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Tests\TestCase;
 
@@ -76,6 +78,66 @@ class ScanProjectPredictionsTest extends TestCase
         $this->artisan('predictions:scan');
 
         $this->assertSame(1, AIRecommendation::where('project_id', $project->id)->where('source_type', 'failure_risk')->count());
+    }
+
+    // ── A9 — flux d'alertes Smart : notification poussée sur une nouvelle recommandation sévère ──
+
+    public function test_a_new_high_severity_recommendation_pushes_a_notification(): void
+    {
+        $coordinator = User::factory()->create(['org_id' => $this->org->id, 'role' => 'coordinator']);
+        $project = Project::factory()->create(['org_id' => $this->org->id, 'status' => 'active']);
+        Activity::factory()->create(['project_id' => $project->id, 'status' => 'in_progress', 'end_date' => now()->subDays(10)]);
+        BudgetLine::factory()->create(['project_id' => $project->id, 'allocated' => 100, 'spent' => 95]);
+
+        $this->artisan('predictions:scan');
+
+        $this->assertDatabaseHas('notifications', [
+            'user_id' => $coordinator->id,
+            'type' => 'ai_suggestion',
+        ]);
+    }
+
+    public function test_a_still_unresolved_recommendation_does_not_renotify_on_the_next_run(): void
+    {
+        $coordinator = User::factory()->create(['org_id' => $this->org->id, 'role' => 'coordinator']);
+        $project = Project::factory()->create(['org_id' => $this->org->id, 'status' => 'active']);
+        Activity::factory()->create(['project_id' => $project->id, 'status' => 'in_progress', 'end_date' => now()->subDays(10)]);
+        BudgetLine::factory()->create(['project_id' => $project->id, 'allocated' => 100, 'spent' => 95]);
+
+        $this->artisan('predictions:scan');
+        $afterFirstRun = Notification::where('user_id', $coordinator->id)->where('type', 'ai_suggestion')->count();
+        $this->assertGreaterThan(0, $afterFirstRun);
+
+        $this->artisan('predictions:scan');
+
+        // Still-unresolved recommendations (failure_risk and/or budget_reduction
+        // both plausibly fire from this fixture) must not renotify — the count
+        // must hold steady across a second run, not double.
+        $this->assertSame(
+            $afterFirstRun,
+            Notification::where('user_id', $coordinator->id)->where('type', 'ai_suggestion')->count()
+        );
+    }
+
+    public function test_a_medium_severity_recommendation_does_not_push_a_notification(): void
+    {
+        $seManager = User::factory()->create(['org_id' => $this->org->id, 'role' => 'se_manager']);
+        $project = Project::factory()->create(['org_id' => $this->org->id, 'status' => 'active']);
+        KPI::factory()->create([
+            'project_id' => $project->id,
+            'type' => 'project',
+            'target_value' => 100,
+            'current_value' => 10,
+        ]);
+
+        $this->artisan('predictions:scan');
+
+        // The KPI-off-track recommendation is always MEDIUM priority — never
+        // notification-worthy on its own (see ScanProjectPredictions::flagOffTrackKpis()).
+        $this->assertDatabaseMissing('notifications', [
+            'user_id' => $seManager->id,
+            'type' => 'ai_suggestion',
+        ]);
     }
 
     public function test_resolves_the_failure_risk_recommendation_once_the_score_drops(): void

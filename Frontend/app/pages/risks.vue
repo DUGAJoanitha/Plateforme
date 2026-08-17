@@ -51,6 +51,49 @@
       </div>
     </div>
 
+    <!-- Module 3 — moteur de recommandation : dès qu'un risque passe orange
+         (HIGH) ou rouge (CRITICAL), la plateforme interroge l'historique des
+         risques déjà résolus de l'organisation et propose ici la mesure qui
+         avait fonctionné. Aucune carte n'apparaît s'il n'existe pas de
+         résolution passée comparable — jamais de recommandation inventée. -->
+    <div v-if="mitigationRecommendations.length" class="space-y-3">
+      <div
+        v-for="rec in mitigationRecommendations"
+        :key="rec.id"
+        class="card"
+        style="border-left:4px solid #4a8fa8"
+      >
+        <div class="flex items-start justify-between gap-3 flex-wrap">
+          <div class="flex-1 min-w-[240px]">
+            <div class="flex items-center gap-2 flex-wrap">
+              <span class="font-mono-label text-[10px] px-1.5 py-0.5 rounded" style="background:rgba(74,143,168,0.15);color:#4a8fa8">Recommandation IA</span>
+              <span :class="['badge tabular-nums', levelBadge(rec.risk_level)]">{{ rec.risk_level }}</span>
+            </div>
+            <p class="text-sm font-semibold mt-2" style="color:#16215a;text-wrap:pretty">{{ rec.description }}</p>
+            <p v-if="rec.source_project_name" class="text-xs mt-1" style="color:#8a9099">
+              Source : « {{ rec.source_risk_title }} » ({{ rec.source_project_name }}) · confiance {{ Math.round((rec.confidence || 0) * 100) }} %
+            </p>
+          </div>
+          <div class="flex gap-2 flex-shrink-0">
+            <button
+              v-if="isManager"
+              class="btn-primary"
+              :disabled="decidingRecommendationId === rec.id"
+              @click="applyRecommendation(rec)"
+            >
+              {{ decidingRecommendationId === rec.id ? 'Application...' : 'Appliquer' }}
+            </button>
+            <button
+              v-if="isManager"
+              class="btn-secondary"
+              :disabled="decidingRecommendationId === rec.id"
+              @click="dismissRecommendation(rec)"
+            >Ignorer</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
     <!-- Chart widgets — scoped to the selected project only -->
     <div v-if="selectedProjectId" class="grid grid-cols-1 md:grid-cols-2 gap-4">
       <BarChartWidget
@@ -68,6 +111,17 @@
         />
       </div>
     </div>
+
+    <!-- B2 — courbe de tendance du score de risque global (RiskScoreHistory,
+         un point par recalcul nocturne). -->
+    <LineChartWidget
+      v-if="selectedProjectId && scoreHistory.length"
+      title="Évolution du score de risque global"
+      subtitle="Si la courbe descend, les mesures de mitigation fonctionnent. Si elle monte, le projet dérape."
+      :labels="scoreHistoryLabels"
+      :data="scoreHistoryData"
+      color="#ba1a1a"
+    />
 
     <div v-if="viewMode === 'matrix'" class="card">
       <h2 class="font-display font-semibold text-sm text-on-surface mb-4">Matrice des risques</h2>
@@ -134,6 +188,13 @@
         <label class="block text-xs font-semibold text-on-surface mb-1.5">Mitigation (optionnel)</label>
         <textarea v-model="form.mitigation" class="input-field" rows="2" placeholder="Plan de mitigation"></textarea>
       </div>
+      <div>
+        <label class="block text-xs font-semibold text-on-surface mb-1.5">Propriétaire du risque (optionnel)</label>
+        <select v-model="form.owner_id" class="input-field">
+          <option :value="null">Non assigné</option>
+          <option v-for="u in orgUsers" :key="u.id" :value="u.id">{{ u.name }}</option>
+        </select>
+      </div>
       <p v-if="formError" class="text-xs font-medium" style="color:#ba1a1a">{{ formError }}</p>
       <div class="flex gap-2">
         <button class="btn-primary" :disabled="saving" @click="saveRisk">
@@ -178,11 +239,28 @@
                 <p v-if="risk.category" class="text-xs mt-0.5" style="color:#16215a">{{ risk.category }}</p>
                 <p v-if="risk.title" class="text-xs mt-1" style="color:#8a9099;text-wrap: pretty;">{{ risk.description }}</p>
                 <p v-if="risk.mitigation" class="text-xs mt-1" style="color:#8a9099;text-wrap: pretty;">Mitigation : {{ risk.mitigation }}</p>
+                <!-- B1 — propriétaire + journal d'actions : la donnée existait déjà côté API, seul l'écran manquait. -->
+                <p class="text-xs mt-1" style="color:#4a8fa8">{{ risk.owner?.name ? `Propriétaire : ${risk.owner.name}` : 'Aucun propriétaire assigné' }}</p>
+                <button class="text-[11px] font-semibold hover:underline mt-1" style="color:#8a9099" @click="toggleRiskHistory(risk)">
+                  {{ expandedRiskId === risk.id ? 'Masquer' : 'Voir' }} le journal d'actions
+                </button>
+                <div v-if="expandedRiskId === risk.id" class="mt-2 pl-3 space-y-1" style="border-left:2px solid #e7e8ea">
+                  <p v-if="loadingHistoryFor === risk.id" class="text-xs" style="color:#8a9099">Chargement...</p>
+                  <p v-else-if="!(riskHistoryCache[risk.id] || []).length" class="text-xs" style="color:#8a9099">Aucun changement de statut enregistré.</p>
+                  <p v-for="h in riskHistoryCache[risk.id] || []" :key="h.id" class="text-xs" style="color:#8a9099">
+                    {{ formatDate(h.changed_at) }} — {{ h.changed_by || 'Système' }} : {{ statusLabel(h.previous_status) }} → {{ statusLabel(h.new_status) }}
+                    <span v-if="h.note"> ({{ h.note }})</span>
+                  </p>
+                </div>
               </td>
               <td class="px-6 py-4 text-sm tabular-nums text-on-surface">{{ risk.probability }}/5</td>
               <td class="px-6 py-4 text-sm tabular-nums text-on-surface">{{ risk.impact }}/5</td>
               <td class="px-6 py-4">
-                <span :class="['badge tabular-nums', levelBadge(risk.risk_level)]">{{ risk.risk_level }}</span>
+                <!-- B3 — KRI : feu tricolore par risque, en plus du badge texte existant. -->
+                <div class="flex items-center gap-2">
+                  <span class="w-2.5 h-2.5 rounded-full flex-shrink-0" :style="`background:${kriColor(risk.risk_level)}`" :title="`Indicateur d'alerte précoce : ${risk.risk_level}`"></span>
+                  <span :class="['badge tabular-nums', levelBadge(risk.risk_level)]">{{ risk.risk_level }}</span>
+                </div>
               </td>
               <td class="px-6 py-4">
                 <select
@@ -369,6 +447,7 @@
 import { ref, reactive, computed, onMounted, nextTick } from 'vue'
 import BarChartWidget from '~/components/widgets/BarChartWidget.vue'
 import GaugeWidget from '~/components/widgets/GaugeWidget.vue'
+import LineChartWidget from '~/components/widgets/LineChartWidget.vue'
 
 definePageMeta({ layout: 'default' })
 
@@ -388,9 +467,25 @@ const editingId = ref(null)
 const saving = ref(false)
 const formError = ref('')
 const categories = ['Logistique', 'Financier', 'Sécurité', 'Ressources humaines', 'Technique']
-const form = reactive({ title: '', description: '', category: categories[0], probability: 3, impact: 3, mitigation: '' })
+const form = reactive({ title: '', description: '', category: categories[0], probability: 3, impact: 3, mitigation: '', owner_id: null })
+// B1 — propriétaire du risque : liste des membres du projet, même source que
+// l'assignation d'activité.
+const orgUsers = ref([])
+// B1 — journal d'actions par risque, chargé à la demande (pas au montage :
+// évite un aller-retour par risque tant que personne ne l'a ouvert).
+const expandedRiskId = ref(null)
+const riskHistoryCache = reactive({})
+const loadingHistoryFor = ref(null)
+// B2 — courbe de tendance du score de risque global.
+const scoreHistory = ref([])
 const suggestions = ref([])
 const loadingSuggestions = ref(false)
+// Module 3 — cartes de recommandation issues de l'historique des risques
+// résolus (distinctes des "Suggestions IA" ci-dessous, qui proposent de
+// DÉCLARER un nouveau risque : ici le risque existe déjà, c'est la mesure à
+// lui appliquer qui est proposée).
+const mitigationRecommendations = ref([])
+const decidingRecommendationId = ref(null)
 const regeneratingSuggestions = ref(false)
 const typeRequiredMessage = ref('')
 
@@ -429,6 +524,7 @@ const statusLabels = {
   closed: 'Clôturé',
 }
 const statusLabel = (status) => statusLabels[status] || status
+const formatDate = (value) => value ? new Date(value).toLocaleDateString('fr-FR', { day: '2-digit', month: 'short', year: 'numeric' }) : '—'
 
 const levelBadge = (level) => ({
   CRITICAL: 'badge-error',
@@ -436,6 +532,16 @@ const levelBadge = (level) => ({
   MEDIUM: 'badge-brand',
   LOW: 'badge-success',
 }[level] || 'badge-neutral')
+
+// B3 — KRI : vert/orange/rouge, dérivé du risk_level déjà calculé (aucun
+// nouveau champ) — HIGH et CRITICAL partagent le rouge, seul le badge texte
+// à côté distingue encore les deux.
+const kriColor = (level) => ({
+  CRITICAL: '#ba1a1a',
+  HIGH: '#ba1a1a',
+  MEDIUM: '#c9963a',
+  LOW: '#2e7d32',
+}[level] || '#8a9099')
 
 // §5.4 — Hypothèses
 const assumptionStatusCounts = computed(() => {
@@ -480,6 +586,56 @@ const loadGoals = async () => {
     goals.value = res.data || []
   } catch {
     goals.value = []
+  }
+}
+
+// B1 — pour le sélecteur de propriétaire de risque.
+const loadOrgUsers = async () => {
+  try {
+    const res = await apiFetch('/v1/users')
+    orgUsers.value = res.data || []
+  } catch {
+    orgUsers.value = []
+  }
+}
+
+// B2 — courbe de tendance : RiskScoreHistory est déjà alimentée chaque nuit
+// côté backend, cet appel ne fait que la lire.
+const loadScoreHistory = async () => {
+  const projectId = selectedProjectId.value
+  if (!projectId) {
+    scoreHistory.value = []
+    return
+  }
+  try {
+    const res = await apiFetch(`/v1/projects/${projectId}/risks/score-history`)
+    if (selectedProjectId.value !== projectId) return
+    scoreHistory.value = res.data || []
+  } catch {
+    if (selectedProjectId.value === projectId) scoreHistory.value = []
+  }
+}
+
+const scoreHistoryLabels = computed(() => scoreHistory.value.map(h => new Date(h.created_at).toLocaleDateString('fr-FR', { day: '2-digit', month: 'short' })))
+const scoreHistoryData = computed(() => scoreHistory.value.map(h => h.risk_score))
+
+// B1 — journal d'actions : chargé au premier dépli de la ligne, mis en cache
+// ensuite (un risque clôturé n'a plus de raison de changer entre deux clics).
+const toggleRiskHistory = async (risk) => {
+  if (expandedRiskId.value === risk.id) {
+    expandedRiskId.value = null
+    return
+  }
+  expandedRiskId.value = risk.id
+  if (riskHistoryCache[risk.id]) return
+  loadingHistoryFor.value = risk.id
+  try {
+    const res = await apiFetch(`/v1/risks/${risk.id}`)
+    riskHistoryCache[risk.id] = res.data?.history || []
+  } catch {
+    riskHistoryCache[risk.id] = []
+  } finally {
+    loadingHistoryFor.value = null
   }
 }
 
@@ -559,6 +715,51 @@ const loadRisks = async () => {
     if (selectedProjectId.value === projectId) loading.value = false
   }
   if (selectedProjectId.value === projectId) await loadSuggestions()
+  if (selectedProjectId.value === projectId) await loadScoreHistory()
+  if (selectedProjectId.value === projectId) await loadMitigationRecommendations()
+}
+
+// Module 3 — même garde anti-réponse-obsolète que loadRisks/loadSuggestions.
+const loadMitigationRecommendations = async () => {
+  const projectId = selectedProjectId.value
+  if (!projectId) {
+    mitigationRecommendations.value = []
+    return
+  }
+  try {
+    const res = await apiFetch(`/v1/projects/${projectId}/risks/mitigation-recommendations`)
+    if (selectedProjectId.value !== projectId) return
+    mitigationRecommendations.value = res.data || []
+  } catch {
+    if (selectedProjectId.value === projectId) mitigationRecommendations.value = []
+  }
+}
+
+const applyRecommendation = async (rec) => {
+  decidingRecommendationId.value = rec.id
+  try {
+    await apiFetch(`/v1/risks/${rec.risk_id}/apply-recommendation`, { method: 'POST' })
+    mitigationRecommendations.value = mitigationRecommendations.value.filter(r => r.id !== rec.id)
+    // La mitigation du risque vient de changer : la ligne du registre doit
+    // refléter la mesure appliquée immédiatement.
+    await loadRisks()
+  } catch {
+    // Carte laissée en place — le coordinateur peut réessayer.
+  } finally {
+    decidingRecommendationId.value = null
+  }
+}
+
+const dismissRecommendation = async (rec) => {
+  decidingRecommendationId.value = rec.id
+  try {
+    await apiFetch(`/v1/risks/${rec.risk_id}/dismiss-recommendation`, { method: 'POST' })
+    mitigationRecommendations.value = mitigationRecommendations.value.filter(r => r.id !== rec.id)
+  } catch {
+    // Carte laissée en place — le coordinateur peut réessayer.
+  } finally {
+    decidingRecommendationId.value = null
+  }
 }
 
 const loadSuggestions = async () => {
@@ -623,7 +824,7 @@ const loadProjects = async () => {
       const route = useRoute()
       const fromQuery = Number(route.query.project)
       selectedProjectId.value = projects.value.some(p => p.id === fromQuery) ? fromQuery : projects.value[0].id
-      await Promise.all([loadRisks(), loadAssumptions(), loadGoals()])
+      await Promise.all([loadRisks(), loadAssumptions(), loadGoals(), loadOrgUsers()])
 
       // Deep-link ?tab=assumptions (e.g. from the project page)
       if (route.query.tab === 'assumptions') tab.value = 'assumptions'
@@ -652,6 +853,7 @@ const openCreate = () => {
   form.probability = 3
   form.impact = 3
   form.mitigation = ''
+  form.owner_id = null
   formError.value = ''
   formOpen.value = true
 }
@@ -664,6 +866,7 @@ const openEdit = (risk) => {
   form.probability = risk.probability
   form.impact = risk.impact
   form.mitigation = risk.mitigation || ''
+  form.owner_id = risk.owner_id || null
   formError.value = ''
   formOpen.value = true
 }
@@ -687,7 +890,23 @@ const saveRisk = async () => {
 }
 
 const updateStatus = async (risk, status) => {
-  await apiFetch(`/v1/risks/${risk.id}`, { method: 'PUT', body: { status } })
+  const body = { status }
+
+  // A7/B5 — capturer ce qui a réellement résolu le risque alimente les
+  // recommandations sur un futur risque similaire (voir AIService::
+  // findSimilarResolvedRisks()). Encouragé ici (pas de blocage API si
+  // annulé) plutôt qu'imposé, pour ne jamais empêcher une clôture.
+  if (['mitigated', 'closed'].includes(status)) {
+    const note = await usePrompt().prompt({
+      title: 'Comment ce risque a-t-il été résolu ?',
+      description: 'Cette note aidera à suggérer une solution éprouvée pour un risque similaire à l\'avenir.',
+      placeholder: 'Ex : changement de fournisseur, réallocation budgétaire...',
+      confirmLabel: 'Enregistrer',
+    })
+    if (note) body.resolution_note = note
+  }
+
+  await apiFetch(`/v1/risks/${risk.id}`, { method: 'PUT', body })
   await loadRisks()
 }
 

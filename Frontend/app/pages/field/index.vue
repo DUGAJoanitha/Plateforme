@@ -28,7 +28,7 @@
 
     <!-- Create form -->
     <div v-if="formOpen" class="card-sm space-y-4">
-      <h2 class="font-semibold text-on-surface text-sm">Nouveau formulaire terrain</h2>
+      <h2 class="font-semibold text-on-surface text-sm">{{ editingFormId ? 'Modifier le formulaire terrain' : 'Nouveau formulaire terrain' }}</h2>
       <div>
         <label class="block text-xs font-semibold text-on-surface mb-1.5">Nom</label>
         <input v-model="createForm.name" class="input-field" placeholder="ex: Vérification état forage" />
@@ -114,7 +114,9 @@
 
       <p v-if="createError" class="text-xs font-medium" style="color:#ba1a1a">{{ createError }}</p>
       <div class="flex gap-2">
-        <button class="btn-primary" :disabled="creating" @click="createFieldForm">{{ creating ? 'Publication...' : 'Publier le formulaire' }}</button>
+        <button class="btn-primary" :disabled="creating" @click="createFieldForm">
+          {{ creating ? 'Enregistrement...' : (editingFormId ? 'Enregistrer les modifications' : 'Publier le formulaire') }}
+        </button>
         <button class="btn-secondary" @click="formOpen = false">Annuler</button>
       </div>
     </div>
@@ -139,6 +141,14 @@
               <p class="text-xs mt-0.5 truncate" style="color:#16215a">{{ form.activity?.name || 'Aucune activité liée' }}</p>
               <p class="text-xs mt-0.5" style="color:#8a9099">v{{ form.version }} · {{ form.submissions?.length || 0 }} soumission(s) récentes</p>
             </div>
+            <button
+              type="button"
+              class="text-[10px] font-semibold flex-shrink-0 hover:underline"
+              style="color:#16215a"
+              @click.stop="openEdit(form)"
+            >
+              Modifier
+            </button>
           </div>
         </div>
       </div>
@@ -224,6 +234,17 @@
               </button>
             </div>
             <PhotoLightbox v-model="lightboxIndex" :images="detailTarget.photo_urls" />
+            <!-- A4 — estimation indicative, jamais une preuve. -->
+            <p v-if="detailTarget.photo_headcount_estimate !== null && detailTarget.photo_headcount_estimate !== undefined" class="text-[11px] mt-2" style="color:#8a9099">
+              📷 Estimation IA : ~{{ detailTarget.photo_headcount_estimate }} personne(s) sur la première photo
+              (confiance {{ { high: 'élevée', medium: 'moyenne', low: 'faible' }[detailTarget.photo_headcount_confidence] || detailTarget.photo_headcount_confidence }}) — indicatif, à vérifier.
+            </p>
+            <!-- Module 4 (RGPD) — le floutage n'est appliqué qu'après
+                 validation ; tant qu'il n'a pas eu lieu, on n'affiche rien
+                 plutôt qu'un statut « en attente » qui n'apprendrait rien. -->
+            <p v-if="detailTarget.face_blur_status" class="text-[11px] mt-1" :style="`color:${detailTarget.face_blur_status === 'unavailable' ? '#c9963a' : '#8a9099'}`">
+              {{ faceBlurLabel(detailTarget) }}
+            </p>
           </div>
           <p v-else class="text-xs mb-4" style="color:#8a9099">Aucune photo soumise.</p>
 
@@ -374,6 +395,15 @@ const statusLabel = (s) => statusMap[s]?.label || s
 const statusBadge = (s) => statusMap[s]?.badge || 'badge-neutral'
 const formatDate = (v) => v ? new Date(v).toLocaleString('fr-FR') : ''
 
+// Module 4 (RGPD) — 'unavailable' doit se lire comme un avertissement, pas
+// comme une anonymisation réussie : les photos sont alors restées intactes.
+const faceBlurLabel = (sub) => ({
+  blurred: `🔒 ${sub.faces_blurred_count} visage(s) floutés automatiquement avant archivage (RGPD).`,
+  no_faces: '🔒 Aucun visage détecté sur les photos — rien à anonymiser.',
+  unavailable: '⚠ Anonymisation des visages impossible (détection indisponible) — photos conservées en l\'état.',
+  not_applicable: '',
+}[sub.face_blur_status] || '')
+
 const loadForms = async () => {
   submissions.value = []
   selectedFormId.value = null
@@ -434,7 +464,12 @@ const selectForm = async (form) => {
   }
 }
 
+// null while creating a brand-new form; set to a form's id while editing one
+// — createFieldForm() branches POST vs PUT off this.
+const editingFormId = ref(null)
+
 const openCreate = () => {
+  editingFormId.value = null
   createForm.name = ''
   createForm.description = ''
   createForm.activity_id = assignedActivities.value[0]?.id || ''
@@ -445,6 +480,34 @@ const openCreate = () => {
   createForm.requires_signature = false
   createForm.fields = []
   fieldNameCounter = 0
+  createError.value = ''
+  formOpen.value = true
+}
+
+// There was previously no way back into an already-created form: the
+// "+ Ajouter un champ" builder only ever ran once, at creation — a
+// coordinator who forgot a field, or wanted to add one later, had nothing to
+// click. This reopens the same builder pre-filled from the existing
+// schema_json so createFieldForm() can PUT the change.
+const openEdit = (form) => {
+  editingFormId.value = form.id
+  createForm.name = form.name || ''
+  createForm.description = form.description || ''
+  createForm.activity_id = form.activity_id || form.activity?.id || ''
+  createForm.kpi_id = form.kpi_id || ''
+  createForm.kpi_value_field = form.kpi_value_field || ''
+  createForm.requires_photo = !!form.requires_photo
+  createForm.requires_gps = !!form.requires_gps
+  createForm.requires_signature = !!form.requires_signature
+  const schemaFields = form.schema_json?.fields || []
+  createForm.fields = schemaFields.map((f) => ({
+    name: f.name,
+    label: f.label || f.name,
+    type: f.type || 'text',
+    required: !!f.required,
+    optionsText: (f.options || []).join(', '),
+  }))
+  fieldNameCounter = createForm.fields.length
   createError.value = ''
   formOpen.value = true
 }
@@ -472,20 +535,23 @@ const createFieldForm = async () => {
       })),
     }
 
-    await apiFetch(`/v1/projects/${selectedProjectId.value}/field/forms`, {
-      method: 'POST',
-      body: {
-        name: createForm.name,
-        description: createForm.description || undefined,
-        activity_id: createForm.activity_id,
-        schema_json: JSON.stringify(schema),
-        kpi_id: createForm.kpi_id || undefined,
-        kpi_value_field: createForm.kpi_id ? createForm.kpi_value_field : undefined,
-        requires_photo: createForm.requires_photo,
-        requires_gps: createForm.requires_gps,
-        requires_signature: createForm.requires_signature,
-      },
-    })
+    const body = {
+      name: createForm.name,
+      description: createForm.description || undefined,
+      activity_id: createForm.activity_id,
+      schema_json: JSON.stringify(schema),
+      kpi_id: createForm.kpi_id || undefined,
+      kpi_value_field: createForm.kpi_id ? createForm.kpi_value_field : undefined,
+      requires_photo: createForm.requires_photo,
+      requires_gps: createForm.requires_gps,
+      requires_signature: createForm.requires_signature,
+    }
+
+    if (editingFormId.value) {
+      await apiFetch(`/v1/projects/${selectedProjectId.value}/field/forms/${editingFormId.value}`, { method: 'PUT', body })
+    } else {
+      await apiFetch(`/v1/projects/${selectedProjectId.value}/field/forms`, { method: 'POST', body })
+    }
     formOpen.value = false
     await loadForms()
   } catch (error) {

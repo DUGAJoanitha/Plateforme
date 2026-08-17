@@ -17,7 +17,7 @@
     <!-- Project selector -->
     <div class="flex items-center gap-3 flex-wrap">
       <label class="text-xs font-semibold text-on-surface">Projet</label>
-      <select v-model="selectedProjectId" class="input-field w-auto min-w-[260px]" style="padding-top:8px;padding-bottom:8px" @change="load">
+      <select v-model="selectedProjectId" class="input-field w-auto min-w-[260px]" style="padding-top:8px;padding-bottom:8px" @change="onProjectChange">
         <option v-for="p in projects" :key="p.id" :value="p.id">{{ p.name }}</option>
       </select>
 
@@ -31,6 +31,30 @@
           <div v-if="reportMenuOpen" class="card-sm report-format-panel" @click.stop>
             <button class="menu-item" type="button" @click="downloadBudgetReport('pdf')">PDF</button>
             <button class="menu-item" type="button" @click="downloadBudgetReport('excel')">Excel</button>
+          </div>
+        </Transition>
+      </div>
+
+      <!-- Le bailleur ne déclenche jamais de génération (ReportPolicy::generate
+           l'exclut délibérément), mais peut télécharger les rapports déjà
+           générés par le comptable/coordinateur — ReportPolicy::viewAny/
+           download l'autorisent déjà, seule cette page ne l'exposait pas. -->
+      <div v-if="isPartner && selectedProjectId" class="relative" data-purpose="budget-report-menu">
+        <button class="btn-secondary" type="button" @click="reportMenuOpen = !reportMenuOpen">
+          Rapports budgétaires ({{ financialReports.length }})
+        </button>
+        <Transition name="report-menu">
+          <div v-if="reportMenuOpen" class="card-sm report-format-panel" style="width:280px" @click.stop>
+            <p v-if="!financialReports.length" class="text-xs px-2 py-1" style="color:#8a9099">Aucun rapport généré pour ce projet.</p>
+            <button
+              v-for="r in financialReports" :key="r.id"
+              class="menu-item text-left"
+              type="button"
+              :disabled="downloadingReportId === r.id"
+              @click="downloadExistingReport(r)"
+            >
+              {{ formatDate(r.created_at) }} — {{ r.parameters?.format === 'excel' ? 'Excel' : 'PDF' }}
+            </button>
           </div>
         </Transition>
       </div>
@@ -323,9 +347,48 @@
         </div>
         <div>
           <label class="block text-xs font-semibold text-on-surface mb-1.5">Code comptable (optionnel)</label>
-          <input v-model="form.account_code" class="input-field" placeholder="ex: 601000" maxlength="20" />
+          <!-- Plan comptable imposé par le bailleur, si un bailleur avec un
+               catalogue est rattaché au projet — sinon simple champ libre. -->
+          <select v-if="availableAccountCodes.length" v-model="form.account_code" class="input-field">
+            <option value="">— Sélectionner ou saisir librement —</option>
+            <option v-for="code in availableAccountCodes" :key="code.id" :value="code.code">{{ code.code }} — {{ code.label }}</option>
+          </select>
+          <input v-model="form.account_code" class="input-field mt-1.5" placeholder="ex: 601000" maxlength="20" />
         </div>
       </div>
+
+      <!-- Hiérarchie Objectif -> Activité -> Ligne budgétaire : rattacher
+           directement les activités qui utiliseront cette ligne. Optionnel —
+           une activité peut toujours choisir sa ligne de son côté aussi. -->
+      <div v-if="budgetLineGoals.length">
+        <label class="block text-xs font-semibold text-on-surface mb-1.5">Activités concernées (optionnel)</label>
+        <div class="space-y-2 max-h-48 overflow-y-auto p-3 rounded-xl" style="border:1px solid #e7e8ea">
+          <div v-for="goal in budgetLineGoals" :key="goal.id">
+            <p class="text-[10px] font-semibold uppercase tracking-wide mb-1" style="color:#8a9099">{{ goal.title }}</p>
+            <label v-for="activity in goal.activities" :key="activity.id" class="flex items-center gap-2 text-xs py-0.5 cursor-pointer" style="color:#16215a">
+              <input type="checkbox" :value="activity.id" v-model="form.activity_ids" />
+              {{ activity.name }}
+            </label>
+          </div>
+        </div>
+      </div>
+
+      <!-- A3 — détecteur d'incohérence finance <-> terrain : fourchette de
+           coût unitaire plausible + KPI d'unités livrées. Optionnel — sans
+           ça, aucun rapprochement n'est possible pour cette ligne. -->
+      <div>
+        <label class="block text-xs font-semibold text-on-surface mb-1.5">Détecteur d'incohérence (optionnel)</label>
+        <p class="text-[11px] mb-2" style="color:#8a9099">Si renseigné, une alerte se déclenche automatiquement si le coût réel par unité livrée sort de cette fourchette.</p>
+        <div class="grid grid-cols-1 md:grid-cols-3 gap-3">
+          <select v-model="form.unit_kpi_id" class="input-field">
+            <option :value="null">Indicateur d'unités livrées...</option>
+            <option v-for="k in budgetLineKpis" :key="k.id" :value="k.id">{{ k.name }}</option>
+          </select>
+          <input v-model.number="form.expected_unit_cost_min" type="number" min="0" class="input-field" placeholder="Coût min / unité" />
+          <input v-model.number="form.expected_unit_cost_max" type="number" min="0" class="input-field" placeholder="Coût max / unité" />
+        </div>
+      </div>
+
       <p v-if="formError" class="text-xs font-medium" style="color:#ba1a1a">{{ formError }}</p>
       <div class="flex gap-2">
         <button class="btn-primary" :disabled="saving" @click="createBudget">{{ saving ? 'Création...' : 'Créer' }}</button>
@@ -394,11 +457,41 @@
               </td>
               <td class="px-6 py-4 text-right">
                 <div class="flex items-center justify-end gap-3">
+                  <!-- Plan §F — burn-rate mensuel de CETTE ligne (pas juste
+                       le rythme global du projet), pour repérer une ligne
+                       qui dérape même quand le projet dans son ensemble
+                       semble sain. -->
+                  <button class="text-xs font-semibold hover:underline" style="color:#16215a" @click="toggleBudgetLineDetail(budget)">
+                    {{ expandedBudgetLineId === budget.id ? 'Masquer' : 'Détail mensuel' }}
+                  </button>
                   <button v-if="canManageBudgetLines" class="text-xs font-semibold hover:underline" style="color:#16215a" @click="openReallocation(budget)">
                     Réallouer
                   </button>
                   <AIAssistantButton v-if="!isPartner" context-type="budget" :context-id="budget.id" label="Analyser cet écart" />
                 </div>
+              </td>
+            </tr>
+            <tr v-if="expandedBudgetLineId === budget.id" :key="`${budget.id}-detail`">
+              <td colspan="7" class="px-6 py-4" style="background:#fafbfc;border-top:1px solid #e7e8ea">
+                <div v-if="loadingBurnRate" class="text-xs" style="color:#8a9099">Chargement...</div>
+                <template v-else-if="budgetLineBurnRate">
+                  <div class="flex items-center gap-6 mb-3 flex-wrap">
+                    <p class="text-xs" style="color:#8a9099">
+                      Rythme moyen : <span class="font-semibold" style="color:#16215a">{{ formatMoney(budgetLineBurnRate.average_monthly_burn) }}/mois</span>
+                    </p>
+                    <p v-if="budgetLineBurnRate.projected_depletion_month" class="text-xs" style="color:#ba1a1a">
+                      Épuisement projeté : <span class="font-semibold">{{ budgetLineBurnRate.projected_depletion_month }}</span>
+                      ({{ budgetLineBurnRate.projected_months_remaining }} mois restants au rythme actuel)
+                    </p>
+                    <p v-else class="text-xs" style="color:#8a9099">Pas de dépense validée récente — aucune projection possible.</p>
+                  </div>
+                  <LineChartWidget
+                    :title="`Dépenses mensuelles — ${budget.category}`"
+                    unit=""
+                    :labels="budgetLineBurnRate.monthly.map((m) => m.month)"
+                    :data="budgetLineBurnRate.monthly.map((m) => m.amount)"
+                  />
+                </template>
               </td>
             </tr>
           </tbody>
@@ -462,6 +555,19 @@
         <div class="md:col-span-2">
           <label class="block text-xs font-semibold text-on-surface mb-1.5">Justificatif principal (PDF, image, Excel)</label>
           <input type="file" accept=".pdf,.jpg,.jpeg,.png,.xlsx" class="input-field" @change="onProofFileChange" />
+          <!-- B/C — OCR : lit la photo, pré-remplit montant/ligne, jamais soumis automatiquement. -->
+          <button
+            v-if="expenseProofFile && isImageFile(expenseProofFile)"
+            type="button"
+            class="btn-secondary mt-2"
+            style="padding:6px 14px;font-size:12px"
+            :disabled="scanningInvoice"
+            @click="scanInvoice"
+          >
+            {{ scanningInvoice ? 'Lecture...' : '📷 Scanner la facture' }}
+          </button>
+          <p v-if="invoiceScanNote" class="text-xs mt-1.5" style="color:#2e7d32">{{ invoiceScanNote }}</p>
+          <p v-if="invoiceScanError" class="text-xs mt-1.5" style="color:#ba1a1a">{{ invoiceScanError }}</p>
         </div>
         <div class="md:col-span-2">
           <label class="block text-xs font-semibold text-on-surface mb-1.5">Pièces jointes supplémentaires (optionnel)</label>
@@ -478,24 +584,27 @@
       </div>
     </div>
 
-    <!-- Liste des Dépenses Récentes — table unifiée (en attente / validées /
-         rejetées via le même filtre), plutôt que deux sections séparées :
-         Approuver/Rejeter reste strictement réservé au comptable
-         (ExpensePolicy::validate/reject), les autres rôles voient la même
-         liste en lecture seule. Pas pour le Bailleur (ledger détaillé, hors
-         périmètre CDC pour ce rôle). -->
-    <div v-if="!isPartner" class="table-container">
+    <!-- Liste des Dépenses Récentes — table unifiée (en attente / approuvées /
+         payées / rejetées via le même filtre). Approuver l'opportunité est
+         réservé au coordinateur (ExpensePolicy::approve, depuis 'pending'
+         uniquement) ; valider/payer est réservé au comptable
+         (ExpensePolicy::validate, depuis 'coordinator_approved' uniquement).
+         Le bailleur voit la même liste, mais uniquement les dépenses payées
+         (le backend force ce filtre — voir FinanceController::expenses()). -->
+    <div class="table-container">
       <div class="p-6 flex items-center justify-between flex-wrap gap-3" style="border-bottom:1px solid #e7e8ea">
         <h3 class="font-display text-base font-bold" style="color:#16215a">Liste des Dépenses Récentes</h3>
-        <select v-model="historyStatus" class="input-field w-auto" style="padding-top:6px;padding-bottom:6px" @change="loadHistory">
+        <select v-if="!isPartner" v-model="historyStatus" class="input-field w-auto" style="padding-top:6px;padding-bottom:6px" @change="loadHistory">
           <option value="pending">En attente</option>
-          <option value="validated">Validées</option>
+          <option value="coordinator_approved">Approuvées — à payer</option>
+          <option value="validated">Payées</option>
           <option value="rejected">Rejetées</option>
         </select>
+        <span v-else class="badge badge-success text-xs">Dépenses payées</span>
       </div>
       <div v-if="loadingHistory" class="p-6 text-sm" style="color:#8a9099">Chargement...</div>
       <div v-else-if="!historyExpenses.length" class="p-6 text-sm" style="color:#8a9099">
-        Aucune dépense {{ historyStatus === 'pending' ? 'en attente' : historyStatus === 'validated' ? 'validée' : 'rejetée' }}.
+        Aucune dépense {{ isPartner ? 'payée pour le moment' : { pending: 'en attente', coordinator_approved: 'approuvée en attente de paiement', validated: 'payée', rejected: 'rejetée' }[historyStatus] }}.
       </div>
       <div v-else class="overflow-x-auto">
         <table class="w-full text-left border-collapse">
@@ -515,8 +624,20 @@
               <td class="px-6 py-3">
                 <p class="text-sm font-semibold" :style="e.description ? 'color:#16215a' : 'color:#c7cbd1;font-style:italic'">{{ e.description || 'Détails réservés au comptable' }}</p>
                 <p class="font-mono-label text-xs mt-0.5" style="color:#8a9099">
-                  {{ e.budget_line?.category }}{{ e.activity?.name ? ` · ${e.activity.name}` : '' }}{{ (e.attachments?.length || 0) > 0 ? ` · ${e.attachments.length} pièce(s) jointe(s)` : '' }}
+                  {{ e.budget_line?.category }}{{ e.activity?.name ? ` · ${e.activity.name}` : '' }}
                 </p>
+                <!-- Bailleur (Plan) : "vérifier visuellement les factures d'achat
+                     validées" — liens réels vers les pièces jointes, pas
+                     seulement leur nombre. Aussi utile au comptable. -->
+                <div v-if="e.attachments?.length" class="flex flex-wrap gap-2 mt-1.5">
+                  <a
+                    v-for="att in e.attachments" :key="att.id"
+                    :href="att.url" target="_blank" rel="noopener"
+                    class="font-mono-label text-[10px] px-2 py-0.5 rounded-md"
+                    style="color:#16215a;background:#eef1f7;text-decoration:none"
+                  >📎 {{ att.original_name || att.type || 'Pièce jointe' }}</a>
+                </div>
+                <p v-else-if="(e.attachments?.length || 0) === 0 && e.has_proof === false && !isPartner" class="text-[10px] mt-1" style="color:#c7cbd1">Aucune pièce jointe</p>
               </td>
               <td class="px-6 py-3 font-mono-label text-sm tabular-nums" style="color:#16215a">
                 {{ formatMoney(e.amount) }}
@@ -528,27 +649,46 @@
               <td class="px-6 py-3">
                 <div class="flex flex-col gap-1 items-start">
                   <span class="badge text-xs" :class="expenseStatusBadge(e.status)">{{ expenseStatusLabel(e.status) }}</span>
-                  <span v-if="e.requires_coordinator_notification" class="badge badge-warning text-xs">Notifié coordinateur</span>
+                  <span v-if="e.requires_coordinator_notification" class="badge badge-warning text-xs">Comptable notifié</span>
                   <span v-if="exceedsAllocation(e)" class="badge badge-error text-xs" title="Cette dépense dépasse le solde disponible de la ligne budgétaire">Dépassement détecté</span>
+                  <!-- Plan §D — jamais bloquant : juste un signal visible au
+                       comptable avant sa décision de paiement. -->
+                  <span
+                    v-if="e.eligibility_warnings?.length"
+                    class="badge badge-warning text-xs"
+                    :title="e.eligibility_warnings.join(' — ')"
+                  >⚠ Éligibilité bailleur</span>
+                  <!-- Plan §E — même reçu réutilisé sur une autre dépense du projet. -->
+                  <span
+                    v-if="e.duplicate_attachment_warning"
+                    class="badge badge-error text-xs"
+                    :title="e.duplicate_attachment_warning"
+                  >⚠ Justificatif dupliqué</span>
                 </div>
               </td>
               <td class="px-6 py-3">
-                <!-- Plan §B.7 — une dépense en devise étrangère sans taux
-                     confirmé exige que le comptable en fixe un pour valider. -->
-                <div v-if="isAccountant && e.status === 'pending' && e.currency && !e.exchange_rate" class="flex flex-col gap-1.5">
+                <!-- Étape 1 — le coordinateur approuve l'opportunité (ExpensePolicy::approve). -->
+                <div v-if="isCoordinatorApprover && e.status === 'pending'" class="flex items-center gap-2 flex-shrink-0">
+                  <button class="btn-primary" style="padding:6px 14px;font-size:12px" :disabled="actingOnExpense === e.id" @click="approveExpense(e)">Approuver l'opportunité</button>
+                  <button class="btn-secondary" style="padding:6px 14px;font-size:12px;color:#ba1a1a;border-color:#ba1a1a" :disabled="actingOnExpense === e.id" @click="openRejectPrompt(e)">Rejeter</button>
+                </div>
+                <!-- Étape 2 — le comptable valide la conformité et paie (ExpensePolicy::validate).
+                     Plan §B.7 — une dépense en devise étrangère sans taux confirmé exige un taux avant paiement. -->
+                <div v-else-if="isAccountant && e.status === 'coordinator_approved' && e.currency && !e.exchange_rate" class="flex flex-col gap-1.5">
                   <label class="text-[10px] font-semibold" style="color:#8a9099">Taux de change ({{ e.currency }} → {{ selectedProject?.reference_currency || 'XOF' }})</label>
                   <div class="flex items-center gap-2">
                     <input v-model.number="exchangeRateInputs[e.id]" type="number" step="0.000001" min="0" class="input-field w-24" style="padding:4px 6px" placeholder="ex: 655.96" />
-                    <button class="btn-primary" style="padding:6px 14px;font-size:12px" :disabled="actingOnExpense === e.id || !exchangeRateInputs[e.id]" @click="validateExpense(e, exchangeRateInputs[e.id])">Valider avec ce taux</button>
+                    <button class="btn-primary" style="padding:6px 14px;font-size:12px" :disabled="actingOnExpense === e.id || !exchangeRateInputs[e.id]" @click="validateExpense(e, exchangeRateInputs[e.id])">Payer avec ce taux</button>
                     <button class="btn-secondary" style="padding:6px 14px;font-size:12px;color:#ba1a1a;border-color:#ba1a1a" :disabled="actingOnExpense === e.id" @click="openRejectPrompt(e)">Rejeter</button>
                   </div>
                 </div>
-                <div v-else-if="isAccountant && e.status === 'pending'" class="flex items-center gap-2 flex-shrink-0">
-                  <button class="btn-primary" style="padding:6px 14px;font-size:12px" :disabled="actingOnExpense === e.id" @click="validateExpense(e)">Approuver</button>
+                <div v-else-if="isAccountant && e.status === 'coordinator_approved'" class="flex items-center gap-2 flex-shrink-0">
+                  <button class="btn-primary" style="padding:6px 14px;font-size:12px" :disabled="actingOnExpense === e.id" @click="validateExpense(e)">Payer</button>
                   <button class="btn-secondary" style="padding:6px 14px;font-size:12px;color:#ba1a1a;border-color:#ba1a1a" :disabled="actingOnExpense === e.id" @click="openRejectPrompt(e)">Rejeter</button>
                 </div>
-                <span v-else-if="e.status === 'validated'" class="text-xs italic" style="color:#8a9099">Approuvé par {{ e.validator?.name || '—' }}</span>
-                <span v-else-if="e.status === 'rejected'" class="text-xs italic" style="color:#8a9099">Rejeté par {{ e.validator?.name || '—' }}</span>
+                <span v-else-if="e.status === 'coordinator_approved'" class="text-xs italic" style="color:#8a9099">Approuvé par {{ e.coordinator_approver?.name || '—' }}, en attente du comptable</span>
+                <span v-else-if="e.status === 'validated'" class="text-xs italic" style="color:#8a9099">Payé par {{ e.validator?.name || '—' }}</span>
+                <span v-else-if="e.status === 'rejected'" class="text-xs italic" style="color:#8a9099">Rejeté par {{ e.validator?.name || e.coordinator_approver?.name || '—' }}</span>
                 <span v-else class="text-xs" style="color:#c7cbd1">—</span>
               </td>
             </tr>
@@ -704,6 +844,79 @@
                 </template>
               </div>
             </div>
+
+            <!-- Plan comptable imposé par ce bailleur — le comptable (et les
+                 gestionnaires) alimentent ce catalogue, utilisé ensuite comme
+                 suggestion à la création d'une ligne budgétaire ci-dessus. -->
+            <div class="mt-4 pt-3" style="border-top:1px solid #f3f4f6">
+              <p class="text-[10px] font-semibold uppercase tracking-wide mb-2" style="color:#8a9099">Plan comptable</p>
+              <p v-if="!(pf.funder?.account_codes || []).length" class="text-xs" style="color:#8a9099">Aucun code comptable défini pour ce bailleur.</p>
+              <div v-for="code in pf.funder?.account_codes || []" :key="code.id" class="flex items-center justify-between py-1">
+                <span class="text-xs" style="color:#16215a">{{ code.code }} — {{ code.label }}</span>
+                <button v-if="isAccountant || canManageBudgetLines" class="text-[10px] font-semibold hover:underline" style="color:#ba1a1a" @click="removeAccountCode(pf, code)">Supprimer</button>
+              </div>
+
+              <div v-if="isAccountant || canManageBudgetLines" class="mt-2">
+                <button v-if="accountCodeFormOpen !== pf.id" class="text-xs font-semibold hover:underline" style="color:#16215a" @click="openAccountCodeForm(pf)">+ Ajouter un code comptable</button>
+                <div v-else class="space-y-2">
+                  <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
+                    <input v-model="accountCodeForm.code" class="input-field" style="padding:4px 6px" placeholder="Code, ex: 601000" maxlength="20" />
+                    <input v-model="accountCodeForm.label" class="input-field" style="padding:4px 6px" placeholder="Libellé, ex: Achats de fournitures" />
+                  </div>
+                  <p v-if="accountCodeFormError" class="text-xs font-medium" style="color:#ba1a1a">{{ accountCodeFormError }}</p>
+                  <div class="flex gap-2">
+                    <button class="btn-primary" style="padding:4px 10px;font-size:11px" :disabled="savingAccountCode" @click="addAccountCode(pf)">Enregistrer</button>
+                    <button class="btn-secondary" style="padding:4px 10px;font-size:11px" @click="accountCodeFormOpen = null">Annuler</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Plan §D — règles d'éligibilité de ce bailleur : jamais
+                 bloquantes, juste une alerte visible au comptable à la
+                 validation d'une dépense (voir FunderEligibilityService). -->
+            <div class="mt-4 pt-3" style="border-top:1px solid #f3f4f6">
+              <p class="text-[10px] font-semibold uppercase tracking-wide mb-2" style="color:#8a9099">Règles d'éligibilité</p>
+              <p v-if="!(pf.funder?.eligibility_rules || []).length" class="text-xs" style="color:#8a9099">Aucune règle définie pour ce bailleur.</p>
+              <div v-for="rule in pf.funder?.eligibility_rules || []" :key="rule.id" class="flex items-start justify-between gap-2 py-1">
+                <div>
+                  <p class="text-xs font-semibold" style="color:#16215a">{{ eligibilityRuleSummary(rule) }}</p>
+                  <p class="text-[11px]" style="color:#8a9099">{{ rule.message }}</p>
+                </div>
+                <button v-if="isAccountant || canManageBudgetLines" class="text-[10px] font-semibold hover:underline flex-shrink-0" style="color:#ba1a1a" @click="removeEligibilityRule(pf, rule)">Supprimer</button>
+              </div>
+
+              <div v-if="isAccountant || canManageBudgetLines" class="mt-2">
+                <button v-if="eligibilityRuleFormOpen !== pf.id" class="text-xs font-semibold hover:underline" style="color:#16215a" @click="openEligibilityRuleForm(pf)">+ Ajouter une règle</button>
+                <div v-else class="space-y-2">
+                  <select v-model="eligibilityRuleForm.rule_type" class="input-field" style="padding:4px 6px">
+                    <option value="forbidden_keyword">Mot-clé interdit (ex: alcool)</option>
+                    <option value="amount_cap">Plafond de montant</option>
+                  </select>
+                  <input
+                    v-if="eligibilityRuleForm.rule_type === 'forbidden_keyword'"
+                    v-model="eligibilityRuleForm.keywords"
+                    class="input-field"
+                    style="padding:4px 6px"
+                    placeholder="Mots interdits séparés par des virgules, ex: alcool, boisson alcoolisée"
+                  />
+                  <input
+                    v-else
+                    v-model.number="eligibilityRuleForm.max_amount"
+                    type="number"
+                    class="input-field"
+                    style="padding:4px 6px"
+                    placeholder="Montant plafond, ex: 500000"
+                  />
+                  <input v-model="eligibilityRuleForm.message" class="input-field" style="padding:4px 6px" placeholder="Message affiché au comptable, ex: Devis comparatifs requis." />
+                  <p v-if="eligibilityRuleFormError" class="text-xs font-medium" style="color:#ba1a1a">{{ eligibilityRuleFormError }}</p>
+                  <div class="flex gap-2">
+                    <button class="btn-primary" style="padding:4px 10px;font-size:11px" :disabled="savingEligibilityRule" @click="addEligibilityRule(pf)">Enregistrer</button>
+                    <button class="btn-secondary" style="padding:4px 10px;font-size:11px" @click="eligibilityRuleFormOpen = null">Annuler</button>
+                  </div>
+                </div>
+              </div>
+            </div>
           </div>
         </div>
       </div>
@@ -834,12 +1047,16 @@ import { ref, reactive, computed, onMounted, onBeforeUnmount, nextTick } from 'v
 import { Doughnut } from 'vue-chartjs'
 import GaugeWidget from '~/components/widgets/GaugeWidget.vue'
 import BarChartWidget from '~/components/widgets/BarChartWidget.vue'
+import LineChartWidget from '~/components/widgets/LineChartWidget.vue'
 import ComboChartWidget from '~/components/widgets/ComboChartWidget.vue'
 
 definePageMeta({ layout: 'default' })
 
 const { currentUser } = useAuth()
 const isAccountant = computed(() => currentUser.value?.role === 'accountant')
+// Step 1 of 2 (ExpensePolicy::approve) — deliberately coordinator only, not
+// grouped with se_manager like most other management actions on this page.
+const isCoordinatorApprover = computed(() => currentUser.value?.role === 'coordinator')
 // Matches BudgetLinePolicy/ExpensePolicy::viewAny — the bailleur reads the
 // real budget/expense ledger but never creates/submits/validates/generates
 // anything on this page ("il peut visualiser le budget et les dépenses
@@ -863,7 +1080,7 @@ const canManageBudgetLines = computed(() => ['coordinator', 'se_manager', 'super
 const canGenerateReport = computed(() => ['coordinator', 'se_manager', 'accountant', 'super_admin'].includes(currentUser.value?.role))
 
 const reportMenuOpen = ref(false)
-const { generateAndDownload, downloading: generatingReport, error: reportError } = useReportDownload()
+const { generateAndDownload, downloadReport, downloading: generatingReport, error: reportError } = useReportDownload()
 
 const closeReportMenuOnOutsideClick = (e) => {
   if (reportMenuOpen.value && !e.target.closest('[data-purpose="budget-report-menu"]')) reportMenuOpen.value = false
@@ -880,6 +1097,36 @@ const downloadBudgetReport = async (format) => {
   })
 }
 
+// Bailleur : lecture seule des rapports déjà générés (ReportPolicy::viewAny/
+// download le permettent déjà — jamais 'generate'). Chargé seulement pour ce
+// rôle, pas à chaque visite pour tout le monde.
+const financialReports = ref([])
+const downloadingReportId = ref(null)
+const loadFinancialReports = async () => {
+  const projectId = selectedProjectId.value
+  if (!projectId || !isPartner.value) {
+    financialReports.value = []
+    return
+  }
+  try {
+    const res = await apiFetch(`/v1/projects/${projectId}/reports`)
+    if (selectedProjectId.value !== projectId) return
+    const rows = res.data?.data || res.data || []
+    financialReports.value = rows.filter(r => r.type === 'financial' && r.status === 'generated')
+  } catch {
+    if (selectedProjectId.value === projectId) financialReports.value = []
+  }
+}
+
+const downloadExistingReport = async (report) => {
+  downloadingReportId.value = report.id
+  try {
+    await downloadReport(report)
+  } finally {
+    downloadingReportId.value = null
+  }
+}
+
 // Deep-link from a "budget_alert" notification (NotificationService) —
 // highlights and scrolls to the specific budget line once it has loaded.
 const highlightBudgetLineId = ref(null)
@@ -893,8 +1140,13 @@ const loading = ref(true)
 const formOpen = ref(false)
 const saving = ref(false)
 const formError = ref('')
-// Plan §B.9 — code comptable libre, optionnel.
-const form = reactive({ category: '', allocated: 0, account_code: '' })
+// Plan §B.9 — code comptable libre, optionnel. activity_ids : hiérarchie
+// Objectif -> Activité -> Ligne budgétaire, optionnelle elle aussi.
+const form = reactive({
+  category: '', allocated: 0, account_code: '', activity_ids: [],
+  // A3 — détecteur d'incohérence finance <-> terrain, optionnel.
+  unit_kpi_id: null, expected_unit_cost_min: null, expected_unit_cost_max: null,
+})
 const suggestions = ref([])
 const loadingSuggestions = ref(false)
 const regenerating = ref(false)
@@ -938,8 +1190,9 @@ const ipcBadge = (status) => ipcStatusBadges[status] || ipcStatusBadges.unknown
 const formatDate = (value) => value ? new Date(value).toLocaleDateString('fr-FR', { day: '2-digit', month: 'short', year: 'numeric' }) : '—'
 
 const expenseStatusMap = {
-  pending: { label: 'En attente', badge: 'badge-warning' },
-  validated: { label: 'Approuvé', badge: 'badge-success' },
+  pending: { label: 'En attente d’approbation', badge: 'badge-warning' },
+  coordinator_approved: { label: 'Approuvé — en attente de paiement', badge: 'badge-brand' },
+  validated: { label: 'Payé', badge: 'badge-success' },
   rejected: { label: 'Rejeté', badge: 'badge-error' },
 }
 const expenseStatusLabel = (status) => expenseStatusMap[status]?.label || status
@@ -1049,8 +1302,16 @@ const load = async () => {
     summary.value = {}
   }
   loading.value = false
-  await Promise.all([loadSuggestions(), loadMonthlySeries(), loadActivities(), loadReallocations(), loadJournals(), loadIndicators(), loadFunders()])
+  await Promise.all([loadSuggestions(), loadMonthlySeries(), loadActivities(), loadReallocations(), loadJournals(), loadIndicators(), loadFunders(), loadFinancialReports()])
 }
+
+// Switching projects via the selector only ever called load() — budgets/
+// summary refreshed correctly, but historyExpenses (Liste des Dépenses
+// Récentes) silently kept showing the PREVIOUS project's list until a full
+// page reload, since loadHistory() was never in that chain. Pre-existing
+// gap, surfaced while testing the new 2-step approval queue (which lives in
+// that same list) — fixed here rather than left for a future report.
+const onProjectChange = () => Promise.all([load(), loadHistory()])
 
 // Plan §B.5 — TEF/TEB/burn rate/IPC.
 const indicators = ref(null)
@@ -1068,6 +1329,22 @@ const loadIndicators = async () => {
     if (selectedProjectId.value === projectId) indicators.value = null
   }
 }
+
+// Plan comptable imposé par le bailleur : catalogue de codes suggérés,
+// dédupliqué à travers tous les bailleurs du projet (rare d'en avoir
+// plusieurs avec des catalogues qui se chevauchent, mais safe).
+const availableAccountCodes = computed(() => {
+  const seen = new Set()
+  const codes = []
+  for (const pf of funders.value) {
+    for (const code of pf.funder?.account_codes || []) {
+      if (seen.has(code.id)) continue
+      seen.add(code.id)
+      codes.push(code)
+    }
+  }
+  return codes
+})
 
 // Plan §B.6 — plan de financement (bailleurs + tranches).
 const funders = ref([])
@@ -1216,11 +1493,50 @@ const loadProjects = async () => {
   }
 }
 
+// Hiérarchie Objectif -> Activité, chargée à la demande (uniquement à
+// l'ouverture du formulaire de création) plutôt qu'au montage de la page —
+// c'est un champ optionnel du formulaire, pas une donnée dont la page a
+// besoin par défaut.
+const budgetLineGoals = ref([])
+const loadingBudgetLineGoals = ref(false)
+const loadBudgetLineGoals = async () => {
+  if (!selectedProjectId.value) return
+  loadingBudgetLineGoals.value = true
+  try {
+    const res = await apiFetch(`/v1/projects/${selectedProjectId.value}/goals`)
+    budgetLineGoals.value = (res.data || []).filter(g => (g.activities || []).length)
+  } catch {
+    budgetLineGoals.value = []
+  } finally {
+    loadingBudgetLineGoals.value = false
+  }
+}
+
+// A3 — pour le sélecteur d'indicateur d'unités livrées, chargé à la demande
+// comme budgetLineGoals ci-dessus.
+const budgetLineKpis = ref([])
+const loadBudgetLineKpis = async () => {
+  if (!selectedProjectId.value) return
+  try {
+    const res = await apiFetch(`/v1/projects/${selectedProjectId.value}/kpis`)
+    budgetLineKpis.value = res.data || []
+  } catch {
+    budgetLineKpis.value = []
+  }
+}
+
 const openCreate = () => {
   form.category = ''
   form.allocated = 0
+  form.account_code = ''
+  form.activity_ids = []
+  form.unit_kpi_id = null
+  form.expected_unit_cost_min = null
+  form.expected_unit_cost_max = null
   formError.value = ''
   formOpen.value = true
+  loadBudgetLineGoals()
+  loadBudgetLineKpis()
 }
 
 const createBudget = async () => {
@@ -1275,6 +1591,31 @@ const reallocationStatusMap = {
 }
 const reallocationStatusLabel = (status) => reallocationStatusMap[status]?.label || status
 const reallocationStatusBadge = (status) => reallocationStatusMap[status]?.badge || 'badge-neutral'
+
+// Plan §F — burn-rate mensuel par ligne, chargé à la demande seulement
+// (une ligne à la fois dépliée) plutôt qu'en une fois pour toutes les
+// lignes du projet.
+const expandedBudgetLineId = ref(null)
+const budgetLineBurnRate = ref(null)
+const loadingBurnRate = ref(false)
+
+const toggleBudgetLineDetail = async (budget) => {
+  if (expandedBudgetLineId.value === budget.id) {
+    expandedBudgetLineId.value = null
+    return
+  }
+  expandedBudgetLineId.value = budget.id
+  budgetLineBurnRate.value = null
+  loadingBurnRate.value = true
+  try {
+    const res = await apiFetch(`/v1/projects/${selectedProjectId.value}/finance/budgets/${budget.id}/monthly-burn-rate`)
+    budgetLineBurnRate.value = res.data
+  } catch {
+    budgetLineBurnRate.value = null
+  } finally {
+    loadingBurnRate.value = false
+  }
+}
 
 const openReallocation = (budget) => {
   reallocationFromId.value = budget?.id || budgets.value[0]?.id || null
@@ -1456,6 +1797,108 @@ const trancheStatusMap = {
 const trancheStatusLabel = (s) => trancheStatusMap[s]?.label || s
 const trancheStatusBadge = (s) => trancheStatusMap[s]?.badge || 'badge-neutral'
 
+// Plan comptable imposé par le bailleur — même pattern que trancheForm ci-dessus.
+const accountCodeFormOpen = ref(null) // project_funder id, or null
+const accountCodeForm = reactive({ code: '', label: '' })
+const savingAccountCode = ref(false)
+const accountCodeFormError = ref('')
+
+const openAccountCodeForm = (pf) => {
+  accountCodeForm.code = ''
+  accountCodeForm.label = ''
+  accountCodeFormError.value = ''
+  accountCodeFormOpen.value = pf.id
+}
+
+const addAccountCode = async (pf) => {
+  savingAccountCode.value = true
+  accountCodeFormError.value = ''
+  try {
+    await apiFetch(`/v1/projects/${selectedProjectId.value}/funders/${pf.id}/account-codes`, {
+      method: 'POST',
+      body: { ...accountCodeForm },
+    })
+    accountCodeFormOpen.value = null
+    await loadFunders()
+  } catch (error) {
+    accountCodeFormError.value = error?.data?.message || 'Vérifiez les champs du formulaire.'
+  } finally {
+    savingAccountCode.value = false
+  }
+}
+
+const removeAccountCode = async (pf, code) => {
+  const confirmed = await useConfirm().confirm({
+    title: `Supprimer le code "${code.code}" ?`,
+    confirmLabel: 'Supprimer',
+    color: 'danger',
+  })
+  if (!confirmed) return
+  try {
+    await apiFetch(`/v1/projects/${selectedProjectId.value}/funders/${pf.id}/account-codes/${code.id}`, { method: 'DELETE' })
+    await loadFunders()
+  } catch (error) {
+    alert(error?.data?.message || 'Impossible de supprimer ce code.')
+  }
+}
+
+// Plan §D — règles d'éligibilité bailleur, même pattern que le plan
+// comptable ci-dessus. Jamais bloquant côté serveur — juste une alerte au
+// comptable à la validation (Expense.eligibility_warnings).
+const eligibilityRuleFormOpen = ref(null) // project_funder id, or null
+const eligibilityRuleForm = reactive({ rule_type: 'forbidden_keyword', keywords: '', max_amount: null, message: '' })
+const savingEligibilityRule = ref(false)
+const eligibilityRuleFormError = ref('')
+
+const eligibilityRuleSummary = (rule) => rule.rule_type === 'forbidden_keyword'
+  ? `Mots interdits : ${(rule.config_json?.keywords || []).join(', ')}`
+  : `Plafond : ${formatMoney(rule.config_json?.max_amount)}`
+
+const openEligibilityRuleForm = (pf) => {
+  eligibilityRuleForm.rule_type = 'forbidden_keyword'
+  eligibilityRuleForm.keywords = ''
+  eligibilityRuleForm.max_amount = null
+  eligibilityRuleForm.message = ''
+  eligibilityRuleFormError.value = ''
+  eligibilityRuleFormOpen.value = pf.id
+}
+
+const addEligibilityRule = async (pf) => {
+  savingEligibilityRule.value = true
+  eligibilityRuleFormError.value = ''
+  try {
+    const body = { rule_type: eligibilityRuleForm.rule_type, message: eligibilityRuleForm.message }
+    if (eligibilityRuleForm.rule_type === 'forbidden_keyword') {
+      body.keywords = eligibilityRuleForm.keywords.split(',').map((k) => k.trim()).filter(Boolean)
+    } else {
+      body.max_amount = eligibilityRuleForm.max_amount
+    }
+    await apiFetch(`/v1/projects/${selectedProjectId.value}/funders/${pf.id}/eligibility-rules`, { method: 'POST', body })
+    eligibilityRuleFormOpen.value = null
+    await loadFunders()
+  } catch (error) {
+    eligibilityRuleFormError.value = error?.data?.message || 'Vérifiez les champs du formulaire.'
+  } finally {
+    savingEligibilityRule.value = false
+  }
+}
+
+const removeEligibilityRule = async (pf, rule) => {
+  const confirmed = await useConfirm().confirm({
+    title: 'Supprimer cette règle ?',
+    description: rule.message,
+    confirmLabel: 'Supprimer',
+    color: 'danger',
+  })
+  if (!confirmed) return
+  try {
+    await apiFetch(`/v1/projects/${selectedProjectId.value}/funders/${pf.id}/eligibility-rules/${rule.id}`, { method: 'DELETE' })
+    await loadFunders()
+  } catch (error) {
+    alert(error?.data?.message || 'Impossible de supprimer cette règle.')
+  }
+}
+
 // ── Plan §B.8 — journaux de trésorerie (caisse/banque) ──────────────────────
 const journalFormOpen = ref(false)
 const journalForm = reactive({ name: '', type: 'caisse', currency: '', initial_balance: 0 })
@@ -1524,11 +1967,48 @@ const openExpenseForm = () => {
   expenseProofFile.value = null
   expenseProofFiles.value = []
   expenseFormError.value = ''
+  invoiceScanNote.value = ''
+  invoiceScanError.value = ''
   expenseFormOpen.value = true
 }
 
 const onProofFileChange = (event) => {
   expenseProofFile.value = event.target.files?.[0] || null
+  invoiceScanNote.value = ''
+  invoiceScanError.value = ''
+}
+
+// B/C — OCR de facture : lecture indicative seulement, l'utilisateur garde
+// toujours la main pour corriger avant de cliquer "Soumettre" — jamais
+// auto-rempli silencieusement ni auto-soumis.
+const isImageFile = (file) => file?.type?.startsWith('image/')
+const scanningInvoice = ref(false)
+const invoiceScanNote = ref('')
+const invoiceScanError = ref('')
+
+const scanInvoice = async () => {
+  if (!expenseProofFile.value) return
+  scanningInvoice.value = true
+  invoiceScanNote.value = ''
+  invoiceScanError.value = ''
+  try {
+    const body = new FormData()
+    body.append('photo', expenseProofFile.value)
+    const res = await apiFetch(`/v1/projects/${selectedProjectId.value}/finance/invoices/extract`, { method: 'POST', body })
+    const extracted = res?.data
+    if (!extracted) {
+      invoiceScanError.value = "Lecture indisponible pour cette facture — remplissez les champs manuellement."
+      return
+    }
+    if (extracted.amount) expenseForm.amount = extracted.amount
+    if (extracted.vendor) expenseForm.description = expenseForm.description || extracted.vendor
+    if (extracted.suggested_budget_line_id) expenseForm.budget_line_id = extracted.suggested_budget_line_id
+    invoiceScanNote.value = `Facture lue : ${formatMoney(extracted.amount)}${extracted.vendor ? ' — ' + extracted.vendor : ''} — vérifiez avant de soumettre.`
+  } catch (error) {
+    invoiceScanError.value = error?.data?.message || 'Impossible de lire cette facture.'
+  } finally {
+    scanningInvoice.value = false
+  }
 }
 
 const onProofFilesChange = (event) => {
@@ -1576,11 +2056,25 @@ const submitExpense = async () => {
   }
 }
 
-// ── Validation des dépenses (Comptable) ─────────────────────────────────────
+// ── Validation des dépenses (Coordinateur puis Comptable) ──────────────────
 const actingOnExpense = ref(null)
 // Plan §B.7 — un taux par dépense en attente de conversion (clé = expense.id).
 const exchangeRateInputs = reactive({})
 
+// Étape 1 — le coordinateur approuve l'opportunité (ExpensePolicy::approve).
+const approveExpense = async (expense) => {
+  actingOnExpense.value = expense.id
+  try {
+    await apiFetch(`/v1/projects/${selectedProjectId.value}/finance/expenses/${expense.id}/approve`, { method: 'PUT' })
+    await Promise.all([load(), loadHistory()])
+  } catch (error) {
+    alert(error?.data?.message || "Impossible d'approuver cette dépense.")
+  } finally {
+    actingOnExpense.value = null
+  }
+}
+
+// Étape 2 — le comptable valide la conformité et paie (ExpensePolicy::validate).
 const validateExpense = async (expense, exchangeRate) => {
   actingOnExpense.value = expense.id
   try {
@@ -1633,14 +2127,19 @@ const historyExpenses = ref([])
 const loadingHistory = ref(true)
 
 const loadHistory = async () => {
-  if (!selectedProjectId.value || isPartner.value) {
+  if (!selectedProjectId.value) {
     historyExpenses.value = []
     loadingHistory.value = false
     return
   }
   loadingHistory.value = true
   try {
-    const res = await apiFetch(`/v1/projects/${selectedProjectId.value}/finance/expenses?status=${historyStatus.value}`)
+    // partner only ever gets 'validated' expenses back regardless of the
+    // status sent (FinanceController::expenses() forces it server-side) —
+    // requested explicitly here too so the client-side "no results" message
+    // reads correctly without waiting on a round trip.
+    const status = isPartner.value ? 'validated' : historyStatus.value
+    const res = await apiFetch(`/v1/projects/${selectedProjectId.value}/finance/expenses?status=${status}`)
     historyExpenses.value = res.data || []
   } catch {
     historyExpenses.value = []

@@ -21,6 +21,22 @@
         <div :class="['rounded-b-xl px-5 py-3.5 max-w-[80%] md:max-w-[70%] shadow-sm leading-[1.6] text-[14.5px]', msg.isBot ? 'rounded-tr-xl' : 'rounded-tl-xl text-white']"
              :style="msg.isBot ? 'background:#ffffff;color:#16215a' : 'background:#16215a'">
           <p style="white-space: pre-wrap;">{{ msg.text }}</p>
+          <!-- A10 — graphique optionnel joint par le modèle (bloc ```chart```
+               détecté et retiré du texte affiché ci-dessus). -->
+          <div v-if="msg.chart" class="mt-3 -mx-1" style="min-width:260px">
+            <BarChartWidget
+              v-if="msg.chart.type !== 'line'"
+              :title="msg.chart.datasets?.[0]?.label || 'Graphique'"
+              :labels="msg.chart.labels"
+              :datasets="msg.chart.datasets"
+            />
+            <LineChartWidget
+              v-else
+              :title="msg.chart.datasets?.[0]?.label || 'Graphique'"
+              :labels="msg.chart.labels"
+              :data="msg.chart.datasets?.[0]?.data || []"
+            />
+          </div>
           <span class="text-[10px] mt-2 block" :style="msg.isBot ? 'color:#8a9099' : 'color:rgba(255,255,255,0.7)'">{{ msg.timestamp }}</span>
         </div>
       </div>
@@ -52,6 +68,8 @@
 
 <script setup>
 import { ref, onMounted, nextTick } from 'vue'
+import BarChartWidget from '~/components/widgets/BarChartWidget.vue'
+import LineChartWidget from '~/components/widgets/LineChartWidget.vue'
 
 definePageMeta({ layout: 'default' })
 
@@ -68,6 +86,24 @@ const chatArea = ref(null)
 const loadingTexts = ['Réflexion...', 'Analyse de votre demande...', 'Traitement...', 'Presque...']
 
 const timestamp = () => new Date().toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' })
+
+// A10 — le modèle joint parfois un bloc ```chart``` (voir AIService::
+// buildPlatformSystemPrompt) à la toute fin de sa réponse ; on l'extrait ici
+// pour l'afficher comme un vrai graphique plutôt que du JSON brut dans la bulle.
+const CHART_FENCE = /```chart\s*([\s\S]*?)```/
+
+const extractChart = (text) => {
+  const match = text.match(CHART_FENCE)
+  if (!match) return { text, chart: null }
+
+  try {
+    const chart = JSON.parse(match[1].trim())
+    if (!chart?.labels || !chart?.datasets) return { text, chart: null }
+    return { text: text.replace(CHART_FENCE, '').trim(), chart }
+  } catch {
+    return { text, chart: null }
+  }
+}
 
 const scrollToBottom = () => {
   nextTick(() => {
@@ -99,7 +135,9 @@ const sendMessage = async () => {
         history,
       },
     })
-    messages.value.push({ isBot: true, text: res.data?.response || 'Désolé, je n\'ai pas pu générer de réponse.', timestamp: timestamp() })
+    const raw = res.data?.response || 'Désolé, je n\'ai pas pu générer de réponse.'
+    const { text: cleanText, chart } = extractChart(raw)
+    messages.value.push({ isBot: true, text: cleanText, chart, timestamp: timestamp() })
   } catch (error) {
     messages.value.push({ isBot: true, text: 'Le service IA est temporairement indisponible.', timestamp: timestamp() })
   } finally {

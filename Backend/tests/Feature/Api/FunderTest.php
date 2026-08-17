@@ -179,4 +179,69 @@ class FunderTest extends TestCase
             'status' => 'received', 'received_amount' => 100000,
         ])->assertStatus(403);
     }
+
+    // ── Plan comptable imposé par le bailleur (FunderAccountCodePolicy) ────
+
+    public function test_accountant_can_add_an_account_code_to_a_funders_chart_of_accounts(): void
+    {
+        Sanctum::actingAs($this->coordinator, ['*']);
+        $projectFunderId = $this->postJson("/api/v1/projects/{$this->project->id}/funders", ['funder_name' => 'UNICEF'])
+            ->json('data.id');
+
+        $accountant = User::factory()->create(['org_id' => $this->org->id, 'role' => 'accountant']);
+        Sanctum::actingAs($accountant, ['*']);
+
+        $this->postJson("/api/v1/projects/{$this->project->id}/funders/{$projectFunderId}/account-codes", [
+            'code' => '601000',
+            'label' => 'Achats de fournitures',
+        ])->assertStatus(201)->assertJsonPath('data.code', '601000');
+
+        $this->assertDatabaseHas('funder_account_codes', ['code' => '601000', 'label' => 'Achats de fournitures']);
+
+        // Shared across every project the same funder finances.
+        $this->getJson("/api/v1/projects/{$this->project->id}/funders/{$projectFunderId}/account-codes")
+            ->assertStatus(200)->assertJsonCount(1, 'data');
+    }
+
+    public function test_account_code_must_be_unique_per_funder(): void
+    {
+        Sanctum::actingAs($this->coordinator, ['*']);
+        $projectFunderId = $this->postJson("/api/v1/projects/{$this->project->id}/funders", ['funder_name' => 'PNUD'])
+            ->json('data.id');
+
+        $this->postJson("/api/v1/projects/{$this->project->id}/funders/{$projectFunderId}/account-codes", [
+            'code' => '602000', 'label' => 'Carburant',
+        ])->assertStatus(201);
+
+        $this->postJson("/api/v1/projects/{$this->project->id}/funders/{$projectFunderId}/account-codes", [
+            'code' => '602000', 'label' => 'Doublon',
+        ])->assertStatus(422);
+    }
+
+    public function test_field_agent_cannot_manage_account_codes(): void
+    {
+        Sanctum::actingAs($this->coordinator, ['*']);
+        $projectFunderId = $this->postJson("/api/v1/projects/{$this->project->id}/funders", ['funder_name' => 'GIZ'])
+            ->json('data.id');
+
+        $this->loginAs('field_agent');
+        $this->postJson("/api/v1/projects/{$this->project->id}/funders/{$projectFunderId}/account-codes", [
+            'code' => '603000', 'label' => 'x',
+        ])->assertStatus(403);
+    }
+
+    public function test_coordinator_can_remove_an_account_code(): void
+    {
+        Sanctum::actingAs($this->coordinator, ['*']);
+        $projectFunderId = $this->postJson("/api/v1/projects/{$this->project->id}/funders", ['funder_name' => 'AFD'])
+            ->json('data.id');
+        $codeId = $this->postJson("/api/v1/projects/{$this->project->id}/funders/{$projectFunderId}/account-codes", [
+            'code' => '604000', 'label' => 'x',
+        ])->json('data.id');
+
+        $this->deleteJson("/api/v1/projects/{$this->project->id}/funders/{$projectFunderId}/account-codes/{$codeId}")
+            ->assertStatus(200);
+
+        $this->assertDatabaseMissing('funder_account_codes', ['id' => $codeId]);
+    }
 }

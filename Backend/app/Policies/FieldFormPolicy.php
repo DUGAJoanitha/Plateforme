@@ -34,6 +34,11 @@ class FieldFormPolicy
         return in_array($user->role, self::FULL_ACCESS_ROLES, true);
     }
 
+    public function update(User $user, FieldForm $form): bool
+    {
+        return in_array($user->role, self::FULL_ACCESS_ROLES, true);
+    }
+
     /**
      * Field data submission is a field_agent-only action — no exceptions,
      * not even for coordinator/se_manager/super_admin. Submission belongs

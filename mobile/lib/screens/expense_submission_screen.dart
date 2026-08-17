@@ -12,7 +12,20 @@ import '../core/theme/app_theme.dart';
 /// field_agent) — validation/rejection stays accountant-only and has no
 /// mobile UI at all, this app's mobile surface being field-agent-first.
 class ExpenseSubmissionScreen extends StatefulWidget {
-  const ExpenseSubmissionScreen({super.key});
+  // Pre-fill when reached from a specific activity's own detail (e.g. "Mon
+  // travail" → "Soumettre une dépense pour cette activité") instead of the
+  // generic FAB — skips making the agent re-find the right project/budget
+  // line/activity they were just looking at.
+  final int? initialProjectId;
+  final int? initialActivityId;
+  final int? initialBudgetLineId;
+
+  const ExpenseSubmissionScreen({
+    super.key,
+    this.initialProjectId,
+    this.initialActivityId,
+    this.initialBudgetLineId,
+  });
 
   @override
   State<ExpenseSubmissionScreen> createState() =>
@@ -31,12 +44,22 @@ class _ExpenseSubmissionScreenState extends State<ExpenseSubmissionScreen> {
   int? _selectedBudgetLineId;
   int? _selectedActivityId;
   String? _proofPath;
+  // Tracks which picker set _proofPath — image_picker's web XFile.path is a
+  // blob: URL with no real extension, so sniffing the path string can't
+  // reliably tell a photo from a PDF the way it could on native.
+  bool _proofIsImage = false;
 
   bool _loadingProjects = true;
   bool _loadingBudgetLines = false;
   bool _loadingActivities = false;
   bool _submitting = false;
   String? _error;
+
+  // B/C — OCR de facture : lecture indicative du justificatif, jamais
+  // auto-soumise — l'agent garde toujours la main pour corriger.
+  bool _scanningInvoice = false;
+  String? _scanNote;
+  String? _scanError;
 
   @override
   void initState() {
@@ -59,11 +82,14 @@ class _ExpenseSubmissionScreenState extends State<ExpenseSubmissionScreen> {
       final projects = ((res['data'] as List?) ?? [])
           .cast<Map<String, dynamic>>();
       if (!mounted) return;
+      final preselected = widget.initialProjectId != null &&
+              projects.any((p) => p['id'] == widget.initialProjectId)
+          ? widget.initialProjectId
+          : null;
       setState(() {
         _projects = projects;
-        _selectedProjectId = projects.isNotEmpty
-            ? projects.first['id'] as int
-            : null;
+        _selectedProjectId =
+            preselected ?? (projects.isNotEmpty ? projects.first['id'] as int : null);
       });
       if (_selectedProjectId != null) {
         await _loadBudgetLines(_selectedProjectId!);
@@ -88,7 +114,14 @@ class _ExpenseSubmissionScreenState extends State<ExpenseSubmissionScreen> {
       final activities =
           await FinanceService.instance.listActivities(projectId);
       if (!mounted) return;
-      setState(() => _activities = activities);
+      final preselected = widget.initialActivityId != null &&
+              activities.any((a) => a['id'] == widget.initialActivityId)
+          ? widget.initialActivityId
+          : null;
+      setState(() {
+        _activities = activities;
+        if (preselected != null) _selectedActivityId = preselected;
+      });
     } catch (_) {
       if (mounted) setState(() => _activities = []);
     } finally {
@@ -105,11 +138,14 @@ class _ExpenseSubmissionScreenState extends State<ExpenseSubmissionScreen> {
     try {
       final lines = await FinanceService.instance.listBudgetLines(projectId);
       if (!mounted) return;
+      final preselected = widget.initialBudgetLineId != null &&
+              lines.any((l) => l['id'] == widget.initialBudgetLineId)
+          ? widget.initialBudgetLineId
+          : null;
       setState(() {
         _budgetLines = lines;
-        _selectedBudgetLineId = lines.isNotEmpty
-            ? lines.first['id'] as int
-            : null;
+        _selectedBudgetLineId =
+            preselected ?? (lines.isNotEmpty ? lines.first['id'] as int : null);
       });
     } catch (_) {
       if (mounted) setState(() => _budgetLines = []);
@@ -125,7 +161,14 @@ class _ExpenseSubmissionScreenState extends State<ExpenseSubmissionScreen> {
         maxWidth: 1600,
         imageQuality: 85,
       );
-      if (photo != null) setState(() => _proofPath = photo.path);
+      if (photo != null) {
+        setState(() {
+          _proofPath = photo.path;
+          _proofIsImage = true;
+          _scanNote = null;
+          _scanError = null;
+        });
+      }
     } catch (_) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
@@ -134,6 +177,47 @@ class _ExpenseSubmissionScreenState extends State<ExpenseSubmissionScreen> {
           ),
         );
       }
+    }
+  }
+
+  /// B/C — OCR de facture : lecture indicative, jamais auto-soumise —
+  /// l'agent garde toujours la main pour corriger avant "Soumettre".
+  Future<void> _scanInvoice() async {
+    if (_proofPath == null || _selectedProjectId == null || _scanningInvoice) {
+      return;
+    }
+    setState(() {
+      _scanningInvoice = true;
+      _scanNote = null;
+      _scanError = null;
+    });
+    try {
+      final extracted = await FinanceService.instance.scanInvoice(_selectedProjectId!, _proofPath!);
+      if (!mounted) return;
+      if (extracted == null) {
+        setState(() => _scanError = 'Lecture indisponible pour cette facture — remplissez les champs manuellement.');
+        return;
+      }
+      setState(() {
+        final amount = extracted['amount'];
+        if (amount != null) _amountController.text = '$amount';
+        final vendor = extracted['vendor'] as String?;
+        if (vendor != null && vendor.isNotEmpty && _descriptionController.text.trim().isEmpty) {
+          _descriptionController.text = vendor;
+        }
+        final suggestedLineId = extracted['suggested_budget_line_id'];
+        if (suggestedLineId is int && _budgetLines.any((b) => b['id'] == suggestedLineId)) {
+          _selectedBudgetLineId = suggestedLineId;
+        }
+        _scanNote = 'Facture lue : ${extracted['amount']} FCFA'
+            '${vendor != null && vendor.isNotEmpty ? ' — $vendor' : ''} — vérifiez avant de soumettre.';
+      });
+    } on ApiException catch (e) {
+      if (mounted) setState(() => _scanError = e.message);
+    } catch (_) {
+      if (mounted) setState(() => _scanError = 'Impossible de lire cette facture.');
+    } finally {
+      if (mounted) setState(() => _scanningInvoice = false);
     }
   }
 
@@ -147,7 +231,12 @@ class _ExpenseSubmissionScreenState extends State<ExpenseSubmissionScreen> {
         allowedExtensions: ['pdf'],
       );
       if (result != null && result.files.isNotEmpty && result.files.first.path != null) {
-        setState(() => _proofPath = result.files.first.path);
+        setState(() {
+          _proofPath = result.files.first.path;
+          _proofIsImage = false;
+          _scanNote = null;
+          _scanError = null;
+        });
       }
     } catch (_) {
       if (mounted) {
@@ -421,7 +510,11 @@ class _ExpenseSubmissionScreenState extends State<ExpenseSubmissionScreen> {
                         ),
                         IconButton(
                           icon: const Icon(Icons.close, size: 18),
-                          onPressed: () => setState(() => _proofPath = null),
+                          onPressed: () => setState(() {
+                            _proofPath = null;
+                            _scanNote = null;
+                            _scanError = null;
+                          }),
                         ),
                       ],
                     ),
@@ -457,6 +550,29 @@ class _ExpenseSubmissionScreenState extends State<ExpenseSubmissionScreen> {
                     label: const Text('Joindre un document (PDF)'),
                   ),
                 ),
+                // B/C — OCR : uniquement pour une photo (le backend ne lit
+                // que jpg/jpeg/png, jamais un PDF).
+                if (_proofPath != null && _proofIsImage) ...[
+                  const SizedBox(height: 8),
+                  Align(
+                    alignment: Alignment.centerLeft,
+                    child: OutlinedButton.icon(
+                      onPressed: _scanningInvoice ? null : _scanInvoice,
+                      icon: const Icon(Icons.document_scanner_outlined, size: 18),
+                      label: Text(_scanningInvoice ? 'Lecture...' : 'Scanner la facture'),
+                    ),
+                  ),
+                ],
+                if (_scanNote != null)
+                  Padding(
+                    padding: const EdgeInsets.only(top: 6),
+                    child: Text(_scanNote!, style: const TextStyle(fontSize: 12, color: Colors.green)),
+                  ),
+                if (_scanError != null)
+                  Padding(
+                    padding: const EdgeInsets.only(top: 6),
+                    child: Text(_scanError!, style: const TextStyle(fontSize: 12, color: AppColors.error)),
+                  ),
                 const SizedBox(height: 28),
                 SizedBox(
                   width: double.infinity,

@@ -110,6 +110,20 @@ const COMMANDS = {
   async type(text) { if (page) await page.keyboard.type(text, { delay: 20 }); },
   async press(key) { if (page) await page.keyboard.press(key); },
 
+  // Flutter web (CanvasKit) paints everything to a <canvas> — there's no
+  // real DOM for selector-based click/fill to find. Real Playwright mouse
+  // events (not a synthetic dispatchEvent via eval) are what Flutter's
+  // pointer-binding actually listens for, so a raw x,y click is the only
+  // reliable way to drive it from this driver.
+  async mouse(args) {
+    if (!page) return console.log('ERROR: launch first');
+    const [x, y] = args.split(/\s+/).map(Number);
+    try {
+      await page.mouse.click(x, y);
+      console.log('mouse click ->', x, y);
+    } catch (e) { console.log('mouse click ->', x, y, 'ERROR:', e.message.split('\n')[0]); }
+  },
+
   // Nuxt SSR ships static HTML before Vue hydrates; a click before
   // hydration finishes falls through to the native, unhandled DOM (e.g. a
   // form's default GET submit instead of the @submit.prevent handler).

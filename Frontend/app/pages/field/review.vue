@@ -3,7 +3,7 @@
     <div class="page-header">
       <div>
         <h1 class="page-title">Soumissions à revoir</h1>
-        <p class="page-subtitle">Soumissions terrain signalées par les contrôles automatiques de fraude</p>
+        <p class="page-subtitle">Signalements de fraude, rejets en attente de correction, et resoumissions des agents</p>
       </div>
     </div>
 
@@ -25,7 +25,7 @@
       <div v-else-if="!submissions.length" class="card text-center py-10">
         <LucideIcon name="CheckCircle" class="w-6 h-6 mb-2 mx-auto" style="color:#e7e8ea" />
         <p class="text-sm font-semibold" style="color:#16215a">Rien à revoir</p>
-        <p class="text-xs mt-1" style="color:#8a9099">Aucune soumission signalée pour ce projet.</p>
+        <p class="text-xs mt-1" style="color:#8a9099">Aucune soumission signalée, rejetée ou en attente pour ce projet.</p>
       </div>
 
       <div v-else class="space-y-4">
@@ -43,11 +43,17 @@
                 {{ sub.activity?.name || 'Aucune activité liée' }} · {{ formatDate(sub.created_at) }}
               </p>
             </div>
-            <span class="badge badge-error">Suspicion de fraude détectée — vérification requise</span>
+            <span class="badge" :class="statusBadgeClass(sub.status)">{{ statusBadgeLabel(sub.status) }}</span>
+          </div>
+
+          <!-- Motif de rejet (soumission déjà rejetée — resoumission attendue de l'agent) -->
+          <div v-if="sub.status === 'rejected' && sub.validation_notes" class="p-3 rounded-xl mb-4" style="background:rgba(186,26,26,0.06);border:1px solid rgba(186,26,26,0.2)">
+            <p class="text-xs font-semibold" style="color:#ba1a1a">Motif du rejet</p>
+            <p class="text-xs mt-1" style="color:#8a9099">{{ sub.validation_notes }}</p>
           </div>
 
           <!-- Détails des vérifications échouées -->
-          <div class="space-y-2 mb-4">
+          <div v-if="sub.status === 'flagged_fraud'" class="space-y-2 mb-4">
             <div
               v-for="check in flaggedChecks(sub)"
               :key="check.id"
@@ -58,6 +64,22 @@
               <p v-if="check.details_json?.message" class="text-xs mt-1" style="color:#8a9099">{{ check.details_json.message }}</p>
             </div>
             <p v-if="!flaggedChecks(sub).length" class="text-xs" style="color:#8a9099">Aucun détail de vérification disponible.</p>
+          </div>
+
+          <!-- Avertissements : non bloquants, mais utiles au relecteur (ex.
+               comptage automatique indisponible, plus de personnes sur la
+               photo que déclaré). Affichés pour tous les statuts, pas
+               seulement les soumissions signalées. -->
+          <div v-if="warningChecks(sub).length" class="space-y-2 mb-4">
+            <div
+              v-for="check in warningChecks(sub)"
+              :key="check.id"
+              class="p-3 rounded-xl"
+              style="background:rgba(201,150,58,0.08);border:1px solid rgba(201,150,58,0.25)"
+            >
+              <p class="text-xs font-semibold" style="color:#c9963a">{{ checkLabel(check.check_type) }}</p>
+              <p class="text-xs mt-1" style="color:#8a9099">{{ check.details_json.message }}</p>
+            </div>
           </div>
 
           <!-- Photos soumises -->
@@ -74,6 +96,12 @@
                 <img :src="url" class="w-24 h-24 object-cover rounded-lg" style="border:1px solid #e7e8ea" alt="Photo soumise" />
               </button>
             </div>
+            <!-- A4 — estimation indicative, jamais une preuve : à comparer
+                 visuellement par le relecteur avec les données déclarées. -->
+            <p v-if="sub.photo_headcount_estimate !== null && sub.photo_headcount_estimate !== undefined" class="text-[11px] mt-2" style="color:#8a9099">
+              📷 Estimation IA : ~{{ sub.photo_headcount_estimate }} personne(s) sur la première photo
+              (confiance {{ { high: 'élevée', medium: 'moyenne', low: 'faible' }[sub.photo_headcount_confidence] || sub.photo_headcount_confidence }}) — indicatif, à vérifier.
+            </p>
           </div>
 
           <!-- Signature -->
@@ -105,11 +133,14 @@
 
           <!-- Actions -->
           <div class="flex gap-2 flex-wrap pt-3" style="border-top:1px solid #e7e8ea">
-            <button v-if="canClearFlag" class="btn-secondary" style="color:#4a8fa8" @click="openClearFlag(sub)">
+            <button v-if="sub.status === 'flagged_fraud' && canClearFlag" class="btn-secondary" style="color:#4a8fa8" @click="openClearFlag(sub)">
               Lever le flag
             </button>
-            <button class="btn-secondary" style="color:#ba1a1a" @click="openReject(sub)">
-              Rejeter définitivement
+            <button v-if="sub.status === 'pending'" class="btn-primary" :disabled="validatingId === sub.id" @click="submitValidate(sub)">
+              {{ validatingId === sub.id ? 'Envoi...' : 'Valider' }}
+            </button>
+            <button v-if="sub.status !== 'rejected'" class="btn-secondary" style="color:#ba1a1a" @click="openReject(sub)">
+              Rejeter{{ sub.status === 'flagged_fraud' ? ' définitivement' : '' }}
             </button>
           </div>
         </div>
@@ -188,9 +219,26 @@ const checkLabels = {
   gps_out_of_bounds: 'GPS hors de la zone de référence du projet',
   metadata_inconsistency: 'Incohérence dans les métadonnées de la photo',
   ai_visual_analysis: 'Analyse IA du contenu de la photo',
+  headcount_coherence: 'Incohérence entre le nombre déclaré et le comptage sur la photo',
 }
 const checkLabel = (type) => checkLabels[type] || type
 const flaggedChecks = (sub) => (sub.fraud_check_results || []).filter((c) => c.result === 'flagged')
+
+// Les avertissements ne bloquent jamais une soumission (seul 'flagged' le
+// fait), mais un relecteur qui doit trancher a besoin de les voir : c'est là
+// que se trouve, entre autres, « comptage impossible à vérifier ».
+const warningChecks = (sub) => (sub.fraud_check_results || []).filter((c) => c.result === 'warning' && c.details_json?.message)
+
+const statusBadges = {
+  flagged_fraud: { label: 'Suspicion de fraude détectée — vérification requise', class: 'badge-error' },
+  // A 'pending' row on this screen is either a first submission still
+  // waiting, or a resoumission after a rejection — same badge either way,
+  // since the point of this queue is "needs your decision" either way.
+  pending: { label: 'En attente de revue', class: 'badge-warning' },
+  rejected: { label: 'Rejetée — en attente de correction par l\'agent', class: 'badge-error' },
+}
+const statusBadgeLabel = (status) => statusBadges[status]?.label || status
+const statusBadgeClass = (status) => statusBadges[status]?.class || 'badge-error'
 
 const formatDate = (v) => (v ? new Date(v).toLocaleString('fr-FR') : '—')
 
@@ -202,7 +250,7 @@ const load = async () => {
   }
   loading.value = true
   try {
-    const res = await apiFetch(`/v1/projects/${projectId}/field/submissions?status=flagged_fraud`)
+    const res = await apiFetch(`/v1/projects/${projectId}/field/submissions?status=flagged_fraud,rejected,pending`)
     // A slow, still in-flight request for a project the user has since
     // switched away from must not overwrite the newly selected project's
     // data (see the identical fix/comment in risks.vue/kpis.vue/finance.vue).
@@ -303,6 +351,23 @@ const submitReject = async () => {
     rejectError.value = error?.data?.message || 'Impossible de rejeter cette soumission.'
   } finally {
     rejecting.value = false
+  }
+}
+
+// ── Valider (les soumissions 'pending' listées ici — resoumissions après
+// rejet, ou flags levés — n'avaient aucune action de validation sur cet
+// écran ; il fallait rouvrir la page Terrain principale pour ça). ────────
+const validatingId = ref(null)
+
+const submitValidate = async (sub) => {
+  validatingId.value = sub.id
+  try {
+    await apiFetch(`/v1/projects/${selectedProjectId.value}/field/submissions/${sub.id}/validate`, { method: 'POST' })
+    await load()
+  } catch (error) {
+    alert(error?.data?.message || 'Impossible de valider cette soumission.')
+  } finally {
+    validatingId.value = null
   }
 }
 

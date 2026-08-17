@@ -3,6 +3,7 @@
 namespace App\Console\Commands;
 
 use App\Models\Activity;
+use App\Models\BudgetLine;
 use App\Models\FieldSubmission;
 use App\Models\Project;
 use App\Models\Risk;
@@ -22,10 +23,15 @@ use Illuminate\Console\Command;
  * Rules (replaces the previous per-activity/per-budget-line/per-KPI
  * granularity with these four project-level ones, per the 5.11 cahier des
  * charges):
- *   1. budget_overrun     — consumption > 90% AND physical pace < 80% of time pace
- *   2. activity_delay     — 3+ activities overdue by more than 7 days
- *   3. project_failure    — budget execution < 50% past the project's halfway mark
- *   4. low_field_activity — no field submission in the last 30 days
+ *   1. budget_overrun       — consumption > 90% AND physical pace < 80% of time pace
+ *   2. activity_delay       — 3+ activities overdue by more than 7 days
+ *   3. project_failure      — budget execution < 50% past the project's halfway mark
+ *   4. low_field_activity   — no field submission in the last 30 days
+ *   5. se_validation_stale  — B3 (KRI) : au moins une soumission existe mais
+ *      aucune n'a été validée par le S&E depuis 45 jours (distinct de la
+ *      règle 4 : celle-ci porte sur le suivi terrain lui-même, celle-ci sur
+ *      le maillon de validation qui peut rester bloqué même quand le terrain
+ *      continue de soumettre).
  *
  * A manual "Nouveau risque" still exists in RiskController::store() for
  * anything the app can't see coming, but it's no longer the primary path.
@@ -54,13 +60,15 @@ class ScanDetectedRisks extends Command
         $closed = 0;
 
         Project::whereIn('status', ['active', 'on_hold'])
-            ->with(['activities', 'budgetLines'])
+            ->with(['activities', 'budgetLines.unitKpi'])
             ->chunkById(50, function ($projects) use (&$created, &$closed) {
                 foreach ($projects as $project) {
                     $created += $this->detectBudgetOverrun($project);
                     $created += $this->detectGlobalDelay($project);
                     $created += $this->detectProjectFailureRisk($project);
                     $created += $this->detectLowFieldActivity($project);
+                    $created += $this->detectSeValidationStale($project);
+                    $created += $this->detectFinanceOperationalGap($project);
                     $closed += $this->autoCloseResolvedRisks($project);
                 }
             });
@@ -229,6 +237,116 @@ class ScanDetectedRisks extends Command
     }
 
     /**
+     * Règle 5 (B3, KRI) — Blocage de la validation S&E : au moins une
+     * soumission terrain existe pour ce projet, mais aucune n'a été validée
+     * par le S&E depuis 45 jours. `updated_at` sert de proxy pour "date de
+     * validation" (pas de colonne validated_at dédiée — même convention que
+     * ailleurs dans ce module). Une soumission encore 'pending'/'synced'
+     * ne compte pas comme validée : c'est justement le blocage recherché.
+     */
+    private function detectSeValidationStale(Project $project): int
+    {
+        if (!$this->detectSeValidationStaleCondition($project)) {
+            return 0;
+        }
+
+        if ($this->hasActiveDetectedRisk($project, 'se_validation_stale')) {
+            return 0;
+        }
+
+        $this->createDetectedRisk($project, [
+            'title' => "Blocage de la validation S&E : {$project->name}",
+            'description' => "Aucune soumission terrain n'a été validée par le Responsable S&E depuis 45 jours. Risque de rupture du suivi terrain.",
+            'category' => 'Technique',
+            'probability' => 3,
+            'impact' => 3,
+            'owner_id' => null,
+        ], 'se_validation_stale');
+
+        return 1;
+    }
+
+    /**
+     * Règle 6 (A3) — "Détecteur de mensonges" : rapproche une dépense
+     * réellement décaissée sur une ligne budgétaire avec le résultat terrain
+     * qu'elle est censée financer (BudgetLine.unit_kpi_id), et compare le
+     * coût réel par unité livrée à la fourchette plausible que le S&E a
+     * définie à la création de la ligne. Purement structuré (aucun appel
+     * LLM) : c'est un rapprochement de données, pas une inférence — l'IA
+     * générative n'intervient qu'après, pour rédiger la mitigation
+     * (generateMitigationPlan(), déjà appelé par createDetectedRisk()).
+     * Sans expected_unit_cost_min/max/unit_kpi_id renseignés sur la ligne,
+     * aucune détection n'est possible pour elle — jamais bloquant.
+     */
+    private function detectFinanceOperationalGap(Project $project): int
+    {
+        $count = 0;
+
+        foreach ($project->budgetLines as $budgetLine) {
+            $count += $this->detectFinanceOperationalGapForLine($project, $budgetLine);
+        }
+
+        return $count;
+    }
+
+    private function detectFinanceOperationalGapForLine(Project $project, BudgetLine $budgetLine): int
+    {
+        $sourceType = 'finance_operational_gap';
+        $sourceId = $budgetLine->id;
+
+        if (!$this->financeOperationalGapCondition($budgetLine, $costPerUnit)) {
+            return 0;
+        }
+
+        if ($project->risks()->where('source_type', $sourceType)->where('source_id', $sourceId)->where('status', '!=', 'closed')->exists()) {
+            return 0;
+        }
+
+        $this->createDetectedRisk($project, [
+            'title' => "Écart ressources/résultats : {$budgetLine->category}",
+            'description' => sprintf(
+                "Écart anormal entre les ressources consommées et les résultats terrain sur \"%s\" : coût réel de %s par unité (\"%s\"), hors de la fourchette attendue (%s à %s).",
+                $budgetLine->category,
+                round($costPerUnit, 2),
+                $budgetLine->unitKpi?->name ?? 'indicateur lié',
+                $budgetLine->expected_unit_cost_min,
+                $budgetLine->expected_unit_cost_max
+            ),
+            'category' => 'Financier',
+            'probability' => 4,
+            'impact' => 5,
+            'owner_id' => null,
+        ], $sourceType, $sourceId);
+
+        return 1;
+    }
+
+    /**
+     * Passes $costPerUnit back by reference so the caller can reuse it in
+     * the description without recomputing — same value, same guard clauses.
+     */
+    private function financeOperationalGapCondition(BudgetLine $budgetLine, ?float &$costPerUnit = null): bool
+    {
+        $costPerUnit = null;
+
+        if ($budgetLine->expected_unit_cost_min === null || $budgetLine->expected_unit_cost_max === null || $budgetLine->unit_kpi_id === null) {
+            return false;
+        }
+
+        $units = (float) ($budgetLine->unitKpi?->current_value ?? 0);
+        if ($units <= 0) {
+            // Nothing delivered yet to compare against — not itself an
+            // anomaly (that's what low_field_activity/project_failure are for).
+            return false;
+        }
+
+        $costPerUnit = (float) $budgetLine->spent / $units;
+
+        return $costPerUnit < (float) $budgetLine->expected_unit_cost_min
+            || $costPerUnit > (float) $budgetLine->expected_unit_cost_max;
+    }
+
+    /**
      * % du temps du projet déjà écoulé (0-100), ou null si les dates de
      * début/fin ne permettent pas le calcul (durée nulle ou négative).
      */
@@ -258,11 +376,12 @@ class ScanDetectedRisks extends Command
     }
 
     /**
-     * source_id is always the project's own id — all four rules are
-     * project-level (unlike the previous per-activity/per-budget-line/
-     * per-KPI granularity), so there is no narrower row to point to.
+     * source_id defaults to the project's own id — rules 1-5 are
+     * project-level, so there is no narrower row to point to. Rule 6
+     * (finance_operational_gap) is per-budget-line, so it passes the
+     * budget line's own id explicitly.
      */
-    private function createDetectedRisk(Project $project, array $attributes, string $sourceType): void
+    private function createDetectedRisk(Project $project, array $attributes, string $sourceType, ?int $sourceId = null): void
     {
         $risk = $project->risks()->create([
             ...$attributes,
@@ -272,7 +391,7 @@ class ScanDetectedRisks extends Command
             'identified_by' => null,
             'identified_at' => now(),
             'source_type' => $sourceType,
-            'source_id' => $project->id,
+            'source_id' => $sourceId ?? $project->id,
         ])->refresh();
 
         $risk->update(['mitigation' => $this->aiService->generateMitigationPlan($risk)]);
@@ -320,8 +439,25 @@ class ScanDetectedRisks extends Command
             'activity_delay' => $this->detectGlobalDelayCondition($project),
             'project_failure' => $this->detectProjectFailureCondition($project),
             'low_field_activity' => $this->detectLowFieldActivityCondition($project),
+            'se_validation_stale' => $this->detectSeValidationStaleCondition($project),
+            'finance_operational_gap' => $this->detectFinanceOperationalGapConditionForRisk($project, $risk),
             default => true,
         };
+    }
+
+    /**
+     * Unlike the other 5 rules (project-level, source_id === project id),
+     * this one is per-budget-line — re-evaluate the specific line the risk
+     * points to (source_id), not the whole project.
+     */
+    private function detectFinanceOperationalGapConditionForRisk(Project $project, Risk $risk): bool
+    {
+        $budgetLine = $project->budgetLines->firstWhere('id', $risk->source_id);
+        if (!$budgetLine) {
+            return false;
+        }
+
+        return $this->financeOperationalGapCondition($budgetLine, $unusedCostPerUnit);
     }
 
     private function detectBudgetOverrunCondition(Project $project): bool
@@ -367,5 +503,20 @@ class ScanDetectedRisks extends Command
         return !FieldSubmission::whereHas('form', fn ($q) => $q->where('project_id', $project->id))
             ->where('created_at', '>=', now()->subDays(30))
             ->exists();
+    }
+
+    private function detectSeValidationStaleCondition(Project $project): bool
+    {
+        $hasAnySubmission = FieldSubmission::whereHas('form', fn ($q) => $q->where('project_id', $project->id))->exists();
+        if (!$hasAnySubmission) {
+            return false;
+        }
+
+        $hasRecentValidation = FieldSubmission::whereHas('form', fn ($q) => $q->where('project_id', $project->id))
+            ->where('status', 'validated')
+            ->where('updated_at', '>=', now()->subDays(45))
+            ->exists();
+
+        return !$hasRecentValidation;
     }
 }

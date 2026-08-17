@@ -32,7 +32,7 @@ class MyWorkController extends \App\Http\Controllers\Controller
                     ->orWhereHas('assignees', fn ($q) => $q->where('users.id', $user->id));
             })
             ->whereNotIn('status', ['completed', 'cancelled'])
-            ->with('project:id,name')
+            ->with('project:id,name', 'budgetLine:id,project_id,category,allocated,spent')
             ->get()
             ->map(fn (Activity $a) => [
                 'source' => 'activity',
@@ -43,6 +43,16 @@ class MyWorkController extends \App\Http\Controllers\Controller
                 'status' => $a->status,
                 'progress' => $a->progress,
                 'project_name' => $a->project?->name,
+                // A field agent previously had no way to see what budget
+                // backs their own activity short of digging through the
+                // whole project's finance module — this surfaces it right
+                // on their task list.
+                'budget_line' => $a->budgetLine ? [
+                    'id' => $a->budgetLine->id,
+                    'category' => $a->budgetLine->category,
+                    'allocated' => (float) $a->budgetLine->allocated,
+                    'balance' => $a->budgetLine->getBalance(),
+                ] : null,
             ]);
 
         $personalTasks = $user->personalTasks()

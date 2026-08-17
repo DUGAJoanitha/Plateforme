@@ -20,6 +20,9 @@ class FinancialTraceabilityTest extends TestCase
     private BudgetLine $budget;
     private User $accountant;
     private User $coordinator;
+    // ExpensePolicy::approve()/reject() now refuse self-approval — needs a
+    // second coordinator distinct from the submitter.
+    private User $approvingCoordinator;
 
     protected function setUp(): void
     {
@@ -30,6 +33,7 @@ class FinancialTraceabilityTest extends TestCase
         $this->budget = BudgetLine::factory()->create(['project_id' => $this->project->id, 'allocated' => 100000, 'spent' => 0]);
         $this->accountant = User::factory()->create(['org_id' => $org->id, 'role' => 'accountant']);
         $this->coordinator = User::factory()->create(['org_id' => $org->id, 'role' => 'coordinator']);
+        $this->approvingCoordinator = User::factory()->create(['org_id' => $org->id, 'role' => 'coordinator']);
     }
 
     public function test_submitting_an_expense_logs_a_financial_audit_entry(): void
@@ -57,6 +61,8 @@ class FinancialTraceabilityTest extends TestCase
             ['amount' => 5000, 'description' => 'Transport']
         );
         $expenseId = $submit->json('data.id');
+        Sanctum::actingAs($this->approvingCoordinator, ['*']);
+        $this->putJson("/api/v1/projects/{$this->project->id}/finance/expenses/{$expenseId}/approve")->assertStatus(200);
 
         Sanctum::actingAs($this->accountant, ['*']);
         $this->putJson("/api/v1/projects/{$this->project->id}/finance/expenses/{$expenseId}/validate")
@@ -77,6 +83,8 @@ class FinancialTraceabilityTest extends TestCase
             ['amount' => 5000, 'description' => 'Transport']
         );
         $expenseId = $submit->json('data.id');
+        Sanctum::actingAs($this->approvingCoordinator, ['*']);
+        $this->putJson("/api/v1/projects/{$this->project->id}/finance/expenses/{$expenseId}/approve")->assertStatus(200);
 
         Sanctum::actingAs($this->accountant, ['*']);
         $this->putJson("/api/v1/projects/{$this->project->id}/finance/expenses/{$expenseId}/reject", ['reason' => 'Justificatif illisible'])
@@ -98,11 +106,14 @@ class FinancialTraceabilityTest extends TestCase
             ['amount' => 5000, 'description' => 'Transport']
         );
         $expenseId = $submit->json('data.id');
+        Sanctum::actingAs($this->approvingCoordinator, ['*']);
+        $this->putJson("/api/v1/projects/{$this->project->id}/finance/expenses/{$expenseId}/approve");
 
         Sanctum::actingAs($this->accountant, ['*']);
         $this->putJson("/api/v1/projects/{$this->project->id}/finance/expenses/{$expenseId}/validate");
 
-        $this->assertSame(2, FinancialAuditLog::where('expense_id', $expenseId)->count());
+        // submitted + coordinator_approved + validated.
+        $this->assertSame(3, FinancialAuditLog::where('expense_id', $expenseId)->count());
     }
 
     public function test_forecast_budget_persists_a_budget_forecast_snapshot(): void

@@ -5,6 +5,8 @@ namespace App\Http\Controllers\Api;
 use App\Concerns\AuthorizesOrganisation;
 use App\Http\Controllers\Controller;
 use App\Models\Funder;
+use App\Models\FunderAccountCode;
+use App\Models\FunderEligibilityRule;
 use App\Models\FunderTranche;
 use App\Models\Project;
 use App\Models\ProjectFunder;
@@ -24,7 +26,11 @@ class FunderController extends Controller
 {
     use AuthorizesOrganisation;
 
-    private const WITH = ['funder', 'tranches'];
+    // 'funder.accountCodes'/'funder.eligibilityRules' ride along here so the
+    // budget-line/expense forms (finance.vue) can read a funder's chart of
+    // accounts and eligibility rules without a dedicated request — this
+    // list is already fetched on every page load regardless.
+    private const WITH = ['funder', 'funder.accountCodes', 'funder.eligibilityRules', 'tranches'];
 
     public function index(Project $project): JsonResponse
     {
@@ -176,5 +182,111 @@ class FunderController extends Controller
         $tranche->delete();
 
         return response()->json(['message' => 'Tranche supprimée']);
+    }
+
+    /**
+     * Plan comptable imposé par le bailleur — le catalogue appartient au
+     * Funder lui-même (partagé entre tous les projets qu'il finance), mais
+     * reste atteint via un projet + son lien ProjectFunder comme tout le
+     * reste de ce contrôleur, pour rester cohérent avec authorizeProject()
+     * plutôt que d'introduire une route "bare" /funders/{funder}.
+     */
+    public function accountCodes(Project $project, ProjectFunder $projectFunder): JsonResponse
+    {
+        $this->authorizeProject($project);
+        abort_if($projectFunder->project_id !== $project->id, 404);
+        $this->authorize('viewAny', FunderAccountCode::class);
+
+        return response()->json([
+            'data' => $projectFunder->funder->accountCodes()->orderBy('code')->get(),
+        ]);
+    }
+
+    public function storeAccountCode(Request $request, Project $project, ProjectFunder $projectFunder): JsonResponse
+    {
+        $this->authorizeProject($project);
+        abort_if($projectFunder->project_id !== $project->id, 404);
+        $this->authorize('create', FunderAccountCode::class);
+
+        $validated = $request->validate([
+            'code' => ['required', 'string', 'max:20', Rule::unique('funder_account_codes')->where('funder_id', $projectFunder->funder_id)],
+            'label' => 'required|string|max:255',
+        ]);
+
+        $accountCode = $projectFunder->funder->accountCodes()->create($validated);
+
+        return response()->json([
+            'message' => 'Code comptable ajouté au plan comptable',
+            'data' => $accountCode,
+        ], 201);
+    }
+
+    public function destroyAccountCode(Project $project, ProjectFunder $projectFunder, FunderAccountCode $accountCode): JsonResponse
+    {
+        $this->authorizeProject($project);
+        abort_if($projectFunder->project_id !== $project->id, 404);
+        abort_if($accountCode->funder_id !== $projectFunder->funder_id, 404);
+        $this->authorize('delete', $accountCode);
+
+        $accountCode->delete();
+
+        return response()->json(['message' => 'Code comptable supprimé']);
+    }
+
+    /**
+     * Plan §D — règles d'éligibilité bailleur (jamais bloquantes, voir
+     * FunderEligibilityService), même famille que le plan comptable ci-dessus.
+     */
+    public function eligibilityRules(Project $project, ProjectFunder $projectFunder): JsonResponse
+    {
+        $this->authorizeProject($project);
+        abort_if($projectFunder->project_id !== $project->id, 404);
+        $this->authorize('viewAny', FunderEligibilityRule::class);
+
+        return response()->json([
+            'data' => $projectFunder->funder->eligibilityRules()->latest()->get(),
+        ]);
+    }
+
+    public function storeEligibilityRule(Request $request, Project $project, ProjectFunder $projectFunder): JsonResponse
+    {
+        $this->authorizeProject($project);
+        abort_if($projectFunder->project_id !== $project->id, 404);
+        $this->authorize('create', FunderEligibilityRule::class);
+
+        $validated = $request->validate([
+            'rule_type' => ['required', Rule::in(['forbidden_keyword', 'amount_cap'])],
+            'message' => 'required|string|max:255',
+            'keywords' => ['required_if:rule_type,forbidden_keyword', 'array'],
+            'keywords.*' => 'string|max:100',
+            'max_amount' => ['required_if:rule_type,amount_cap', 'numeric', 'min:0'],
+        ]);
+
+        $configJson = $validated['rule_type'] === 'forbidden_keyword'
+            ? ['keywords' => $validated['keywords']]
+            : ['max_amount' => $validated['max_amount']];
+
+        $rule = $projectFunder->funder->eligibilityRules()->create([
+            'rule_type' => $validated['rule_type'],
+            'config_json' => $configJson,
+            'message' => $validated['message'],
+        ]);
+
+        return response()->json([
+            'message' => "Règle d'éligibilité ajoutée",
+            'data' => $rule,
+        ], 201);
+    }
+
+    public function destroyEligibilityRule(Project $project, ProjectFunder $projectFunder, FunderEligibilityRule $eligibilityRule): JsonResponse
+    {
+        $this->authorizeProject($project);
+        abort_if($projectFunder->project_id !== $project->id, 404);
+        abort_if($eligibilityRule->funder_id !== $projectFunder->funder_id, 404);
+        $this->authorize('delete', $eligibilityRule);
+
+        $eligibilityRule->delete();
+
+        return response()->json(['message' => "Règle d'éligibilité supprimée"]);
     }
 }

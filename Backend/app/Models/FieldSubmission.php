@@ -44,6 +44,15 @@ class FieldSubmission extends Model
         'synced_at',
         'status',
         'validation_notes',
+        // A4 — estimation indicative du nombre de personnes sur la photo
+        // (vision IA), voir AIService::estimateHeadcount().
+        'photo_headcount_estimate',
+        'photo_headcount_confidence',
+        // Module 4 (RGPD) — trace de l'anonymisation des visages appliquée
+        // après validation du comptage, voir App\Services\FaceBlurService.
+        'face_blur_status',
+        'faces_blurred_count',
+        'faces_blurred_at',
     ];
 
     protected $casts = [
@@ -53,6 +62,7 @@ class FieldSubmission extends Model
         'ai_flags' => 'json',
         'synced_at' => 'datetime',
         'captured_at' => 'datetime',
+        'faces_blurred_at' => 'datetime',
         'gps_lat' => 'float',
         'gps_lng' => 'float',
     ];

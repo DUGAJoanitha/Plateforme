@@ -128,4 +128,128 @@ class RiskTest extends TestCase
         $this->deleteJson("/api/v1/risks/{$risk->id}")->assertStatus(200);
         $this->assertDatabaseMissing('risks', ['id' => $risk->id]);
     }
+
+    // ── B1 — propriétaire de risque ─────────────────────────────────────────
+
+    public function test_can_assign_and_read_back_a_risk_owner(): void
+    {
+        $owner = User::factory()->create(['org_id' => $this->project->org_id, 'role' => 'se_manager']);
+        Sanctum::actingAs($this->user, ['*']);
+
+        $response = $this->postJson("/api/v1/projects/{$this->project->id}/risks", [
+            'title' => 'Rupture de stock intrants',
+            'description' => 'x',
+            'category' => 'Logistique',
+            'probability' => 3,
+            'impact' => 3,
+            'owner_id' => $owner->id,
+        ]);
+
+        $response->assertStatus(201)
+            ->assertJsonPath('data.owner_id', $owner->id)
+            ->assertJsonPath('data.owner.name', $owner->name);
+
+        // The index() listing must also expose the owner (used by the risk list UI), not just show().
+        $this->getJson("/api/v1/projects/{$this->project->id}/risks")
+            ->assertJsonPath('data.0.owner.name', $owner->name);
+    }
+
+    // ── B2 — courbe de tendance du score de risque ──────────────────────────
+
+    public function test_score_history_endpoint_returns_stored_snapshots(): void
+    {
+        \App\Models\RiskScoreHistory::create(['project_id' => $this->project->id, 'risk_score' => 20, 'risk_level' => 'LOW']);
+        \App\Models\RiskScoreHistory::create(['project_id' => $this->project->id, 'risk_score' => 65, 'risk_level' => 'HIGH']);
+
+        Sanctum::actingAs($this->user, ['*']);
+        $response = $this->getJson("/api/v1/projects/{$this->project->id}/risks/score-history")
+            ->assertStatus(200);
+
+        $this->assertCount(2, $response->json('data'));
+        $this->assertSame(20.0, (float) $response->json('data.0.risk_score'));
+        $this->assertSame(65.0, (float) $response->json('data.1.risk_score'));
+    }
+
+    public function test_score_history_is_scoped_to_the_project(): void
+    {
+        $otherProject = Project::factory()->create(['org_id' => $this->project->org_id]);
+        \App\Models\RiskScoreHistory::create(['project_id' => $otherProject->id, 'risk_score' => 90, 'risk_level' => 'CRITICAL']);
+
+        Sanctum::actingAs($this->user, ['*']);
+        $this->getJson("/api/v1/projects/{$this->project->id}/risks/score-history")
+            ->assertStatus(200)
+            ->assertJsonCount(0, 'data');
+    }
+
+    // ── A7/B5 — moteur de recommandations basé sur l'historique (version simple) ──
+
+    public function test_a_resolution_note_can_be_recorded_when_closing_a_risk(): void
+    {
+        $risk = Risk::factory()->create(['project_id' => $this->project->id, 'status' => 'monitoring']);
+        Sanctum::actingAs($this->user, ['*']);
+
+        $this->putJson("/api/v1/risks/{$risk->id}", [
+            'status' => 'closed',
+            'resolution_note' => 'Changement de fournisseur logistique.',
+        ])->assertStatus(200);
+
+        $this->assertSame('Changement de fournisseur logistique.', $risk->fresh()->resolution_note);
+    }
+
+    public function test_closing_a_risk_without_a_resolution_note_is_never_blocked(): void
+    {
+        $risk = Risk::factory()->create(['project_id' => $this->project->id, 'status' => 'monitoring']);
+        Sanctum::actingAs($this->user, ['*']);
+
+        $this->putJson("/api/v1/risks/{$risk->id}", ['status' => 'closed'])
+            ->assertStatus(200)
+            ->assertJsonPath('data.status', 'closed');
+    }
+
+    public function test_mitigation_plan_references_a_similar_past_resolution_in_mock_mode(): void
+    {
+        $resolved = Risk::factory()->create([
+            'project_id' => $this->project->id,
+            'category' => 'Logistique',
+            'title' => 'Retard de livraison de kits sanitaires',
+            'status' => 'closed',
+            'closed_at' => now()->subDays(10),
+            'resolution_note' => 'Changement de fournisseur pour un acteur local plus rapide.',
+        ]);
+
+        Sanctum::actingAs($this->user, ['*']);
+        $response = $this->postJson("/api/v1/projects/{$this->project->id}/risks", [
+            'title' => 'Retard de livraison de matériel médical',
+            'description' => 'x',
+            'category' => 'Logistique',
+            'probability' => 4,
+            'impact' => 4,
+        ]);
+
+        $mitigation = $response->json('data.mitigation');
+        $this->assertStringContainsString($resolved->title, $mitigation);
+        $this->assertStringContainsString('Changement de fournisseur pour un acteur local plus rapide.', $mitigation);
+    }
+
+    public function test_mitigation_plan_ignores_a_resolved_risk_from_a_different_category(): void
+    {
+        Risk::factory()->create([
+            'project_id' => $this->project->id,
+            'category' => 'Financier',
+            'status' => 'closed',
+            'closed_at' => now()->subDays(5),
+            'resolution_note' => 'Réallocation budgétaire.',
+        ]);
+
+        Sanctum::actingAs($this->user, ['*']);
+        $response = $this->postJson("/api/v1/projects/{$this->project->id}/risks", [
+            'title' => 'Retard fournisseur',
+            'description' => 'x',
+            'category' => 'Logistique',
+            'probability' => 3,
+            'impact' => 3,
+        ]);
+
+        $this->assertStringNotContainsString('Réallocation budgétaire.', $response->json('data.mitigation'));
+    }
 }
